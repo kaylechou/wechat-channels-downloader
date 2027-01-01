@@ -91,10 +91,24 @@ Section "Uninstall"
   ;    restore step succeeded or was not needed.
   ClearErrors
   ExecWait '"$INSTDIR\wcd.exe" cleanup --uninstall' $0
+  ${If} ${Errors}
+    StrCpy $0 "无法运行 wcd.exe"
+  ${EndIf}
   ${If} $0 != 0
-    ; Older core without the hook: at least remove the CA files/trust.
-    ExecWait '"$INSTDIR\wcd.exe" ca remove' $1
-    MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（退出码 $0）。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置；$\n并在证书管理器（当前用户 → 受信任的根证书颁发机构）中删除 WCD Local CA（如仍存在）。"
+    ; Fallback: `ca uninstall` revokes the system trust entry by the
+    ; on-disk ca.crt fingerprint and only then deletes the CA files
+    ; (plain file deletion would leave the root trusted). Its exit code
+    ; is checked and reported, never swallowed.
+    ClearErrors
+    ExecWait '"$INSTDIR\wcd.exe" ca uninstall' $1
+    ${If} ${Errors}
+      StrCpy $1 "无法运行 wcd.exe"
+    ${EndIf}
+    ${If} $1 == 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（cleanup 退出码 $0），但证书信任已撤销。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置。"
+    ${Else}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（cleanup 退出码 $0，ca uninstall 退出码 $1）。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置；$\n并在证书管理器（当前用户 → 受信任的根证书颁发机构）中删除 WCD Local CA（如仍存在）。"
+    ${EndIf}
   ${EndIf}
 
   ; 2) Shortcuts + registry (per-user only).

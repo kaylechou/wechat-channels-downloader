@@ -17,6 +17,7 @@ packaging 口径、改 app/CMake 对齐，触点最少。）
 | `aria2/aria2c.exe`（可选） | aria2 官方 Release，同上 |
 | `rules/channels-rules.json` | 捕获规则 |
 | `components-provenance.json` | 组件来源/版本/哈希记录（抓取脚本生成） |
+| `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` | 本软件专有声明 + 第三方组件（FFmpeg GPL-3.0-or-later / aria2c GPL-2.0-or-later / Qt LGPL）许可证、源码获取与 GPL 方案 A/B，构建脚本复制，漏带不得发版 |
 
 `tools/verify_staging.py` 在打包前断言以上必需文件齐全、无私钥/备份/
 `.part` 混入，并输出 staging 的 SHA256 清单。
@@ -57,13 +58,22 @@ NSIS 真打包/安装/卸载尚未在 Windows 真机验证（本机无 makensis/
 
 ## CI / Release
 
-- `.github/workflows/ci.yml`：core 三平台 vet/test/build + 打包工具
-  自测；Windows Qt+NSIS 与 Mac Qt 编译在手动触发/tag 时跑。
-- `.github/workflows/release.yml`：tag `v*` 出草稿 Release（安装包+
-  便携版+组件清单+SHA256SUMS），人工核对后发布，再同步 Enzonic
-  （只留最新）/pluwen，TG 只 push 一份。
-- 工程尚无 .git 远程（审计时），工作流从未在 GitHub 真跑过；首次
-  推送须盯绿。组件设计与信任模型见 `COMPONENTS.md`。
+- `.github/workflows/ci.yml`：core 三平台 gofmt/vet/test（Linux
+  `-race`）/build + 打包工具自测 + 静态门禁（workflow 不变量、
+  govulncheck、ruff 子集）；Windows Qt+NSIS、Mac Qt 编译与
+  Win/Mac 安装卸载冒烟（断言代理恢复/CA 指纹清除）在手动
+  触发/tag 时跑。冒烟 job 为骨架，尚未真跑、真机未验。
+- `.github/workflows/release.yml`：tag `v*` 只读构建 job 出
+  安装包+便携版+组件清单+SHA256SUMS，独立 release job（唯一
+  `contents: write`）验校验和后建草稿 Release；人工过草稿内
+  门禁清单后发布，再同步 Enzonic（只留最新）/pluwen，TG 只
+  push 一份。无 Authenticode/公证证书、清单公钥未钉、Mac
+  FFmpeg pending-pin 均为发版门禁，不造假签名（见
+  ARCHITECTURE.md）。
+- 两个 workflow 顶层均为 `contents: read`，Actions 钉 40 位
+  SHA，Dependabot 每周检查 actions/gomod。CI 首跑与后续状态
+  见 CHANGELOG.md；新门禁/冒烟 job 待推送后真跑确认。组件
+  设计与信任模型见 `COMPONENTS.md`。
 
 ## 核心便携包（无 Qt/FFmpeg 时的诚实产物）
 

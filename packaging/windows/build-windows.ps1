@@ -14,6 +14,10 @@ param(
     [switch]$PortableOnly
 )
 $ErrorActionPreference = "Stop"
+# Version ends up in file names / NSIS defines: strict semver only.
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$') {
+    throw "invalid -Version: $Version"
+}
 $Root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $Stage = Join-Path $Root "dist\stage-windows-amd64"
 $Dist = Join-Path $Root "dist"
@@ -42,8 +46,14 @@ if (-not $SkipQt) {
     $UiExe = Get-ChildItem -Recurse $Build -Filter "WeChatChannelsDownloader.exe" | Select-Object -First 1
     if (-not $UiExe) { throw "WeChatChannelsDownloader.exe not produced" }
     Copy-Item $UiExe.FullName (Join-Path $Stage "WeChatChannelsDownloader.exe") -Force
+    # windeployqt boolean flags take NO value (second review 6.1):
+    # "--no-translations:$false" / "--compiler-runtime=true" are not
+    # valid windeployqt syntax -- a boolean switch is either present
+    # (on) or omitted (off). --no-translations is omitted so Qt
+    # translations are deployed; --compiler-runtime is present so
+    # the VC++ runtime DLLs ship app-locally.
     & (Join-Path $QtDir "bin\windeployqt.exe") --release --compiler-runtime `
-        --no-translations:$false (Join-Path $Stage "WeChatChannelsDownloader.exe")
+        (Join-Path $Stage "WeChatChannelsDownloader.exe")
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 }
 
@@ -58,6 +68,10 @@ if ($LASTEXITCODE -ne 0) { throw "component fetch failed" }
 # 4) Rules + provenance already in staging; copy rules.
 New-Item -ItemType Directory -Force (Join-Path $Stage "rules") | Out-Null
 Copy-Item (Join-Path $Root "rules\channels-rules.json") (Join-Path $Stage "rules\") -Force
+# Licence / third-party notices ship with the app (FFmpeg GPL text is in
+# ffmpeg\LICENSE, fetched with the component).
+Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE"), `
+    (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage -Force
 
 # 5) Verify staging (required files, no private keys/backups, manifest).
 $verifyArgs = @("$Root\tools\verify_staging.py", "--platform", "windows", "--staging", $Stage)

@@ -14,10 +14,14 @@ package update
 //     (packaging/components.lock.json), reviewed by a human before commit.
 //
 // Until PinnedManifestPubKey is filled in (key generated offline by the
-// maintainer, private half never in the repo), network manifests are only
-// accepted over HTTPS from the authoritative host list and executable
-// components default to "notify" (user confirms) rather than silent auto
-// install. See packaging/COMPONENTS.md.
+// maintainer, private half never in the repo), ParseManifest fails
+// closed: online manifest updates are refused outright (DECISIONS.md
+// 定案「发布公钥未钉 = fail-closed」), never accepted unsigned on the
+// strength of HTTPS alone. The single exception is explicit developer
+// mode: WCD_ALLOW_UNSIGNED_MANIFEST=1 in the environment (default off,
+// for local development/testing only — a shipped build must never set
+// it, and it must never be used to pass off a test key as the release
+// key). See packaging/COMPONENTS.md.
 
 import (
 	"crypto/ed25519"
@@ -25,13 +29,30 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
+	"os"
+	"path"
 	"strings"
+	"time"
 )
 
 // PinnedManifestPubKey is the base64 Ed25519 public key that must sign
-// component manifests. Empty = signing key not yet generated; see above.
+// component manifests. Empty = signing key not yet generated; manifests
+// are then refused (fail-closed) unless developer mode is explicitly on.
 const PinnedManifestPubKey = ""
+
+// AllowUnsignedManifestEnv is the explicit developer-mode opt-in that
+// lets ParseManifest accept an unsigned manifest while no release key
+// is pinned. Only the exact value "1" enables it.
+const AllowUnsignedManifestEnv = "WCD_ALLOW_UNSIGNED_MANIFEST"
+
+// pinnedManifestPubKey is the key ParseManifest enforces. It is a var
+// (not the const directly) so tests in this package can pin a throwaway
+// key; production code never reassigns it.
+var pinnedManifestPubKey = PinnedManifestPubKey
+
+func allowUnsignedManifest() bool {
+	return os.Getenv(AllowUnsignedManifestEnv) == "1"
+}
 
 // UpdatePolicy is the per-component automatic-update type shown in the UI
 // (like Seal's 自动更新类型): off / notify / auto.
@@ -92,10 +113,17 @@ type Manifest struct {
 	Signature string `json:"signature,omitempty"`
 }
 
-const DefaultMaxBytes = 256 << 20 // 256 MiB hard cap per component archive
+const DefaultMaxBytes = 256 << 20 // 256 MiB default cap per component archive
+
+// HardMaxBytes bounds even a manifest-declared MaxBytes: a hostile or
+// broken manifest must not be able to raise the download cap without
+// limit.
+const HardMaxBytes = 1 << 30 // 1 GiB
 
 // ParseManifest decodes and validates a manifest. Validation is strict:
 // a malformed or unpinned entry must fail closed, never half-apply.
+// With no release public key pinned, an online manifest is refused
+// unless explicit developer mode (AllowUnsignedManifestEnv=1) is on.
 func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -104,22 +132,81 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	if PinnedManifestPubKey != "" {
-		if err := m.VerifySignature(PinnedManifestPubKey); err != nil {
-			return nil, err
+	if err := m.checkFreshness(manifestNow()); err != nil {
+		return nil, err
+	}
+	if pinnedManifestPubKey == "" {
+		if !allowUnsignedManifest() {
+			return nil, fmt.Errorf("组件清单发布公钥尚未钉入，拒绝在线清单更新（fail-closed；本地开发可显式设 %s=1）", AllowUnsignedManifestEnv)
 		}
+		return &m, nil
+	}
+	if err := m.VerifySignature(pinnedManifestPubKey); err != nil {
+		return nil, err
 	}
 	return &m, nil
+}
+
+// Manifest freshness bounds. A signed-but-ancient manifest replayed by
+// a mirror would roll components back to old (possibly vulnerable)
+// versions, so GeneratedAt is mandatory and bounded on both sides.
+// Vars (not consts) so tests can pin the clock; production code never
+// reassigns them.
+var (
+	manifestMaxAge  = 180 * 24 * time.Hour
+	manifestMaxSkew = 48 * time.Hour // tolerated future-dating (clock skew)
+	manifestNow     = time.Now
+)
+
+// checkFreshness enforces the GeneratedAt window. Missing/malformed
+// timestamps fail closed, in developer mode too: freshness is not part
+// of what the unsigned-manifest exception waives.
+func (m *Manifest) checkFreshness(now time.Time) error {
+	if m.GeneratedAt == "" {
+		return fmt.Errorf("组件清单缺少 generated_at，拒绝（无法判断新鲜度）")
+	}
+	gen, err := time.Parse(time.RFC3339, m.GeneratedAt)
+	if err != nil {
+		return fmt.Errorf("组件清单 generated_at 不合法（应为 RFC3339）: %q", m.GeneratedAt)
+	}
+	if gen.After(now.Add(manifestMaxSkew)) {
+		return fmt.Errorf("组件清单 generated_at 在未来（%s），拒绝", m.GeneratedAt)
+	}
+	if now.Sub(gen) > manifestMaxAge {
+		return fmt.Errorf("组件清单已过期（generated_at %s，超过 %s），拒绝回放旧清单", m.GeneratedAt, manifestMaxAge)
+	}
+	return nil
+}
+
+// validComponentID restricts component ids to a single safe path
+// segment: the id becomes a directory name under the install root, so
+// separators/traversal from a hostile manifest must never reach it.
+func validComponentID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+		case i > 0 && (c == '-' || c == '_'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manifest) Validate() error {
 	if m.SchemaVersion != 1 {
 		return fmt.Errorf("组件清单 schema_version=%d 不支持", m.SchemaVersion)
 	}
+	if len(m.Components) > 64 {
+		return fmt.Errorf("组件清单组件过多")
+	}
 	seen := map[string]bool{}
 	for _, c := range m.Components {
-		if c.ID == "" || c.Version == "" {
-			return fmt.Errorf("组件缺少 id/version")
+		if !validComponentID(c.ID) || c.Version == "" {
+			return fmt.Errorf("组件 id/version 不合法: %q", c.ID)
 		}
 		if seen[c.ID] {
 			return fmt.Errorf("组件 id 重复: %s", c.ID)
@@ -144,19 +231,18 @@ func (a *ComponentAsset) Validate() error {
 	if a.Platform == "" || a.Arch == "" {
 		return fmt.Errorf("资产缺少 platform/arch")
 	}
-	if len(a.URLs) == 0 {
-		return fmt.Errorf("资产 %s/%s 无下载地址", a.Platform, a.Arch)
+	if len(a.URLs) == 0 || len(a.URLs) > 8 {
+		return fmt.Errorf("资产 %s/%s 下载地址数量非法", a.Platform, a.Arch)
 	}
 	for _, u := range a.URLs {
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-			return fmt.Errorf("资产地址必须是 https: %q", u)
+		if err := validateHTTPSURL(u); err != nil {
+			return fmt.Errorf("资产地址必须是公网 https: %q", u)
 		}
 	}
 	if !IsSHA256Hex(a.SHA256) {
 		return fmt.Errorf("资产 %s/%s sha256 未钉住（拒绝自动安装）", a.Platform, a.Arch)
 	}
-	if a.Size < 0 || a.MaxBytes < 0 {
+	if a.Size < 0 || a.MaxBytes < 0 || a.MaxBytes > HardMaxBytes || a.Size > HardMaxBytes {
 		return fmt.Errorf("资产大小非法")
 	}
 	if a.MaxBytes > 0 && a.Size > a.MaxBytes {
@@ -167,16 +253,35 @@ func (a *ComponentAsset) Validate() error {
 	default:
 		return fmt.Errorf("不支持的归档类型 %q", a.Archive)
 	}
-	if len(a.Extract) == 0 {
-		return fmt.Errorf("资产 %s/%s 无提取清单", a.Platform, a.Arch)
+	if len(a.Extract) == 0 || len(a.Extract) > 512 {
+		return fmt.Errorf("资产 %s/%s 提取清单数量非法", a.Platform, a.Arch)
 	}
+	dests := map[string]bool{}
 	for member, dest := range a.Extract {
-		if member == "" || dest == "" || strings.Contains(dest, "..") ||
-			strings.HasPrefix(dest, "/") || strings.Contains(dest, "\\") {
+		if !validExtractPath(member) || !validExtractPath(dest) {
 			return fmt.Errorf("提取路径非法: %q -> %q", member, dest)
 		}
+		if dests[dest] {
+			return fmt.Errorf("提取目标重复: %q", dest)
+		}
+		dests[dest] = true
 	}
 	return nil
+}
+
+// validExtractPath reports whether p is a clean relative slash path:
+// no absolute/drive/backslash forms, no "." or ".." segments.
+func validExtractPath(p string) bool {
+	if p == "" || strings.Contains(p, "\\") || strings.Contains(p, ":") ||
+		path.IsAbs(p) || path.Clean(p) != p {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // AssetFor returns the asset matching platform/arch, or nil.

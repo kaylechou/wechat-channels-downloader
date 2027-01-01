@@ -286,3 +286,124 @@ func TestStartStopRestart(t *testing.T) {
 		t.Fatal("rules widening MITM to com must refuse to start")
 	}
 }
+
+// L-02: upstream Transports are pooled per host (same host reuses, other
+// hosts never share), and the pool map is capped.
+func TestTransportPoolPerHost(t *testing.T) {
+	px := &Server{}
+	a1 := px.transportFor("channels.weixin.qq.com")
+	a2 := px.transportFor("channels.weixin.qq.com")
+	b := px.transportFor("finder.video.qq.com")
+	if a1 != a2 {
+		t.Fatal("same host must reuse pooled Transport")
+	}
+	if a1 == b {
+		t.Fatal("different hosts must not share a Transport/TLS pool")
+	}
+	for i := 0; i < maxPooledHosts+10; i++ {
+		px.transportFor(fmt.Sprintf("h%d.example.com", i))
+	}
+	px.mu.Lock()
+	n := len(px.transports)
+	px.mu.Unlock()
+	if n > maxPooledHosts {
+		t.Fatalf("transport pool unbounded: %d hosts", n)
+	}
+}
+
+// L-02: connections beyond MaxConns get an immediate 503; a freed slot
+// admits the next connection.
+func TestMaxConnsRefusesBeyondCap(t *testing.T) {
+	px := &Server{CA: testCA(t), Rules: rules.Default(), Store: capture.NewStore(), MaxConns: 1}
+	if err := px.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer px.Stop()
+	held, err := net.DialTimeout("tcp", px.Addr(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Partial request: handler occupies the only slot reading headers.
+	io.WriteString(held, "CONNECT example.com:443 HTTP/1.1\r\n")
+	time.Sleep(100 * time.Millisecond)
+
+	second, err := net.DialTimeout("tcp", px.Addr(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.SetDeadline(time.Now().Add(5 * time.Second))
+	line, _ := bufio.NewReader(second).ReadString('\n')
+	second.Close()
+	if !strings.Contains(line, "503") {
+		t.Fatalf("over-cap connection: got %q want 503", line)
+	}
+
+	held.Close()
+	// Slot frees asynchronously; poll until a fresh connection is served
+	// (a bad-port CONNECT proves the handler ran: 403, not 503).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", px.Addr(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		io.WriteString(conn, "CONNECT example.com:22 HTTP/1.1\r\nHost: x\r\n\r\n")
+		line, _ = bufio.NewReader(conn).ReadString('\n')
+		conn.Close()
+		if strings.Contains(line, "403") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot never freed, last status %q", line)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// L-02: inspection buffering slots are bounded; exhaustion is reported
+// (caller streams) instead of buffering without limit.
+func TestInspectSlotBound(t *testing.T) {
+	px := &Server{}
+	var releases []func()
+	for i := 0; i < maxInspectConcurrent; i++ {
+		release, ok := px.tryInspectSlot()
+		if !ok {
+			t.Fatalf("slot %d should be available", i)
+		}
+		releases = append(releases, release)
+	}
+	if _, ok := px.tryInspectSlot(); ok {
+		t.Fatal("inspection slots must be bounded")
+	}
+	releases[0]()
+	release, ok := px.tryInspectSlot()
+	if !ok {
+		t.Fatal("released slot must be reusable")
+	}
+	release()
+	for _, r := range releases[1:] {
+		r()
+	}
+}
+
+func TestIdleWatchdog(t *testing.T) {
+	ctx, w, stop := newIdleWatchdogTimeout(context.Background(), 120*time.Millisecond)
+	defer stop()
+	// Progress keeps it alive past the original deadline.
+	for i := 0; i < 3; i++ {
+		time.Sleep(60 * time.Millisecond)
+		w.touch()
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("watchdog fired despite progress")
+	default:
+	}
+	// No progress: fires.
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog never fired on idle")
+	}
+}

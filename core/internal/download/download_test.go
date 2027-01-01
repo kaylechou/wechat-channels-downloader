@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,6 +326,102 @@ func TestRunConcurrentSameName(t *testing.T) {
 		got, err := os.ReadFile(p)
 		if err != nil || !bytes.Equal(got, full) {
 			t.Fatalf("output %s bad: %v", p, err)
+		}
+	}
+}
+
+// L-03: keyLock entries are removed when the last user releases, waiters
+// keep the entry alive, and same-key critical sections never overlap.
+func TestLockKeyCleanupAndSerialization(t *testing.T) {
+	m := NewManager(t.TempDir(), nil)
+	unlock := m.lockKey("a")
+	unlock()
+	unlock() // idempotent
+	m.keyMu.Lock()
+	n := len(m.keyLock)
+	m.keyMu.Unlock()
+	if n != 0 {
+		t.Fatalf("keyLock not cleaned after release: %d entries", n)
+	}
+
+	var mu sync.Mutex
+	inside, maxInside := 0, 0
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := "shared"
+			if i%4 == 3 {
+				key = fmt.Sprintf("solo-%d", i)
+			}
+			unlock := m.lockKey(key)
+			if key == "shared" {
+				mu.Lock()
+				inside++
+				if inside > maxInside {
+					maxInside = inside
+				}
+				mu.Unlock()
+				time.Sleep(2 * time.Millisecond)
+				mu.Lock()
+				inside--
+				mu.Unlock()
+			}
+			unlock()
+		}(i)
+	}
+	wg.Wait()
+	if maxInside != 1 {
+		t.Fatalf("same-key sections overlapped: maxInside=%d", maxInside)
+	}
+	m.keyMu.Lock()
+	n = len(m.keyLock)
+	m.keyMu.Unlock()
+	if n != 0 {
+		t.Fatalf("keyLock leaked entries after concurrent use: %d", n)
+	}
+}
+
+// Concurrency cap: at most MaxConcurrent transfers run at once.
+func TestMaxConcurrentCap(t *testing.T) {
+	full := mp4Bytes(200)
+	var mu sync.Mutex
+	cur, peak := 0, 0
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cur++
+		if cur > peak {
+			peak = cur
+		}
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		cur--
+		mu.Unlock()
+		w.Write(full)
+	}))
+	defer srv.Close()
+	m := testManager(t.TempDir())
+	m.MaxConcurrent = 2
+	var ids []string
+	for i := 0; i < 5; i++ {
+		item := capture.Item{Title: fmt.Sprintf("视频%d", i), MediaURL: srv.URL + "/v.mp4"}
+		ids = append(ids, m.Enqueue(context.Background(), item, ModeVideo).ID)
+	}
+	// Let the first wave reach the handler, then release everyone.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	p := peak
+	mu.Unlock()
+	if p > 2 {
+		t.Fatalf("peak concurrent transfers %d exceeds cap 2", p)
+	}
+	close(release)
+	for _, id := range ids {
+		if task := waitTask(t, m, id); task.Status != "done" {
+			t.Fatalf("task %s status=%s err=%s", id, task.Status, task.Error)
 		}
 	}
 }

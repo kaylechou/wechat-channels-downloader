@@ -20,8 +20,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# main.cpp 里用了 Q_OBJECT（MainWindow），靠 AUTOMOC 生成 moc 代码，
-# 文件末尾 #include "main.moc" 与之配套，不要删。
+# Q_OBJECT 类在各模块头文件里（CoreProcessManager/LocalApiClient/
+# AppStateStore/MainWindow），靠 AUTOMOC 生成 moc 代码。
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
@@ -30,9 +30,30 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
 # WIN32 / MACOSX_BUNDLE：Windows 下不弹控制台黑窗，macOS 下生成 .app 包；
 # 其它平台这两个关键字被忽略。
+# 按职责拆分（原单文件 main.cpp 约 1676 行）：核心进程 / 网络 /
+# 状态 / 设置 / 界面，main.cpp 只剩入口。
 add_executable(WeChatChannelsDownloader WIN32 MACOSX_BUNDLE
     src/main.cpp
+    src/core/CoreProcessManager.h
+    src/core/CoreProcessManager.cpp
+    src/net/LocalApiClient.h
+    src/net/LocalApiClient.cpp
+    src/state/AppStateStore.h
+    src/state/AppStateStore.cpp
+    src/state/SettingsStore.h
+    src/state/SettingsStore.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
+    src/ui/MainWindowOperations.cpp
+    src/ui/GlassStyle.h
+    src/ui/GlassStyle.cpp
+    src/ui/StatusLight.h
+    src/ui/StatusLight.cpp
+    src/ui/Format.h
+    src/ui/Format.cpp
 )
+
+target_include_directories(WeChatChannelsDownloader PRIVATE src)
 
 target_link_libraries(WeChatChannelsDownloader PRIVATE
     Qt6::Widgets

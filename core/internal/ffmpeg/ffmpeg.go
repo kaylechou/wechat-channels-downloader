@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"wcd/internal/rules"
+	"wcd/internal/safehttp"
 )
 
 const maxBinaryBytes = 300 << 20
@@ -189,15 +188,12 @@ type UpdateInfo struct {
 	SHA256  string `json:"sha256"`
 }
 
+// validateHTTPS is the shared public-https URL policy (safehttp):
+// https only, no credentials, no loopback/private/local host. The
+// dialer re-checks the resolved IP, so DNS cannot swap in a private
+// address after this check.
 func validateHTTPS(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil {
-		return fmt.Errorf("地址不合法")
-	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("地址必须是 https: %s", u.Scheme)
-	}
-	return nil
+	return safehttp.ValidateHTTPSURL(raw)
 }
 
 func (info *UpdateInfo) validate() error {
@@ -218,22 +214,14 @@ func (info *UpdateInfo) validate() error {
 	return nil
 }
 
+// updateClient is the pooled FFmpeg-update shape of the shared
+// safehttp factory (previously a fresh Transport per call, leaking
+// idle connections and drifting from the other update paths).
 func updateClient() *http.Client {
-	return &http.Client{
-		Timeout: 10 * time.Minute,
-		Transport: &http.Transport{
-			DialContext:           rules.SafeDialContext,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			Proxy:                 nil,
-		},
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("重定向次数过多")
-			}
-			return validateHTTPS(r.URL.String())
-		},
-	}
+	return safehttp.SharedClient("ffmpeg-update-10m", safehttp.Options{
+		Timeout: 10 * time.Minute, HTTPSOnlyRedirects: true,
+		MaxIdleConns: 4, MaxConnsPerHost: 4,
+	})
 }
 
 // CheckUpdate fetches a JSON manifest {version,url,sha256} over https.

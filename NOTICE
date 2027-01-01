@@ -1,0 +1,33 @@
+微信视频号下载器（WCD）第三方组件声明
+====================================
+
+本软件本体为专有软件，见 LICENSE。下列第三方组件随包分发或被调用，
+分别遵循其各自许可证；本文件是随包简版汇总，详细清单（版本、
+来源、GPL 方案 A/B 与未尽事项）见随包 THIRD_PARTY_NOTICES.md。
+组件的版本、来源与哈希钉住信息见 packaging/components.lock.json
+与 packaging/COMPONENTS.md，随包另附 components-provenance.json。
+
+1. FFmpeg / FFprobe
+   - 许可证：GPL-3.0-or-later（随包构建含 libx264 等 GPL 组件，
+     整体按 GPL-3.0-or-later 分发；许可证全文随包附于 ffmpeg/LICENSE）
+   - 形式：官方构建源原版二进制，以独立进程调用，不链接进本软件
+   - 源码：https://ffmpeg.org/download.html （官方源码与各构建源链接；
+     Windows 构建源为 gyan.dev，macOS 为 evermeet.cx / osxexperts.net，
+     其对应源码与构建脚本见各构建源站点）
+
+2. aria2（aria2c，可选组件）
+   - 许可证：GPL-2.0-or-later
+   - 形式：官方 Release 原版二进制，以独立进程调用
+   - 源码：https://github.com/aria2/aria2
+
+3. Qt 6（Widgets / Network 运行时）
+   - 许可证：LGPL-3.0-or-later（动态链接，随包部署 Qt 运行库 DLL/框架，
+     未修改 Qt 本身；使用者可按 LGPL 条款替换 Qt 运行库）
+   - 源码：https://www.qt.io/download-open-source
+
+4. Go 标准库与构建工具链
+   - 许可证：BSD-3-Clause（核心为 Go 编译的独立二进制）
+   - 源码：https://go.dev/
+
+如发现随包组件的许可证文本或源码链接缺失/失效，请按 SECURITY.md
+或仓库 Issues 反馈，以便补齐。

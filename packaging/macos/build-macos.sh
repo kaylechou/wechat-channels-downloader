@@ -14,8 +14,17 @@
 set -euo pipefail
 
 VERSION="${1:?usage: build-macos.sh <version> [arm64|amd64]}"
+# Version ends up in file names: strict semver only.
+case "$VERSION" in
+  *[!0-9A-Za-z.-]*|.*|*..*|*-) echo "invalid version: $VERSION" >&2; exit 1 ;;
+esac
+case "$VERSION" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "invalid version: $VERSION" >&2; exit 1 ;;
+esac
 ARCH="${2:-$(uname -m)}"
-case "$ARCH" in arm64|aarch64) ARCH=arm64 ;; x86_64) ARCH=amd64 ;; esac
+case "$ARCH" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=amd64 ;;
+  *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; esac
 SKIP_FFMPEG_DEV=0
 [ "${3:-}" = "--skip-ffmpeg-dev" ] && SKIP_FFMPEG_DEV=1
 
@@ -59,6 +68,9 @@ fi
 # 4) Rules.
 mkdir -p "$MACOS_DIR/rules"
 cp "$ROOT/rules/channels-rules.json" "$MACOS_DIR/rules/"
+# Licence / third-party notices ship with the app (FFmpeg GPL text is in
+# ffmpeg/LICENSE, fetched with the component).
+cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$MACOS_DIR/"
 
 # 5) Verify + ad-hoc sign (unsigned distribution; ad-hoc keeps Gatekeeper
 #    behaviour predictable for right-click-open, it is not Developer ID).

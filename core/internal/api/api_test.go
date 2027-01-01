@@ -60,6 +60,7 @@ func doReq(t *testing.T, h http.Handler, method, path, body string) (int, map[st
 		r.Header.Set("Content-Type", "application/json")
 	}
 	r.Header.Set("X-Token", "test-token-123456")
+	r.Host = "127.0.0.1:12345"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	var out map[string]any
@@ -73,6 +74,7 @@ func TestAuthAndMethodAndBodyLimit(t *testing.T) {
 	_, h := newTestServer(t)
 	// No token -> 401.
 	r := httptest.NewRequest("GET", "/api/health", nil)
+	r.Host = "127.0.0.1:12345"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != 401 {
@@ -358,6 +360,7 @@ func TestConcurrentSaveDirsNoRace(t *testing.T) {
 			r := httptest.NewRequest("POST", "/api/download", strings.NewReader(body))
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("X-Token", "test-token-123456")
+			r.Host = "127.0.0.1:12345"
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 			if w.Code != 200 {
@@ -371,5 +374,144 @@ func TestConcurrentSaveDirsNoRace(t *testing.T) {
 	_, out := doReq(t, h, "GET", "/api/tasks", "")
 	if got := len(out["items"].([]any)); got != 8 {
 		t.Fatalf("want 8 tasks across managers, got %d", got)
+	}
+}
+
+func TestWrapFailClosedEmptyTokenAndHost(t *testing.T) {
+	// Empty token: nobody is served, even with a loopback Host.
+	s := &Server{}
+	h := s.Handler()
+	r := httptest.NewRequest("GET", "/api/health", nil)
+	r.Host = "127.0.0.1:9999"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("empty token must fail closed with 403, got %d", w.Code)
+	}
+	// Non-loopback Host (DNS rebinding shape): 403 even with valid token.
+	_, h2 := newTestServer(t)
+	for _, host := range []string{"evil.example.com", "192.168.1.5:1234", "example.com:80", ""} {
+		r := httptest.NewRequest("GET", "/api/health", nil)
+		r.Host = host
+		r.Header.Set("X-Token", "test-token-123456")
+		w := httptest.NewRecorder()
+		h2.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("host %q must be 403, got %d", host, w.Code)
+		}
+	}
+	for _, host := range []string{"127.0.0.1", "127.0.0.1:8080", "127.5.0.9:1", "localhost", "localhost:8080", "[::1]:8080", "::1"} {
+		if !isLoopbackHost(host) {
+			t.Errorf("host %q must be loopback", host)
+		}
+	}
+	for _, host := range []string{"0.0.0.0", "10.0.0.1", "localhost.evil.com", "evil-localhost", ""} {
+		if isLoopbackHost(host) {
+			t.Errorf("host %q must not be loopback", host)
+		}
+	}
+}
+
+func TestExpandSaveDirVarsAndSensitive(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	t.Setenv("WCD_SECRET_PROBE", "/etc")
+	for _, raw := range []string{
+		"$WCD_SECRET_PROBE/x", "${WCD_SECRET_PROBE}/x", "%WCD_SECRET_PROBE%\\x",
+		"$HOME/../../etc", "/etc/wcd-x", "/usr/local/wcd-x", "/",
+		`\\server\share\dl`, "//server/share/dl", "~root/dl",
+		filepath.Join(home, ".ssh", "dl"), filepath.Join(home, ".wcd", "dl"),
+	} {
+		if got, err := ExpandSaveDir(raw); err == nil {
+			t.Errorf("ExpandSaveDir(%q) = %q, must be rejected", raw, got)
+			os.RemoveAll(got)
+		}
+	}
+	// Whitelisted vars expand; ordinary absolute user dirs stay allowed.
+	t.Setenv("USERPROFILE", home)
+	got, err := ExpandSaveDir("%USERPROFILE%/wcd-test-save-dir2")
+	if err != nil {
+		t.Fatalf("%%USERPROFILE%% expansion: %v", err)
+	}
+	defer os.RemoveAll(got)
+	if got != filepath.Join(home, "wcd-test-save-dir2") {
+		t.Fatalf("USERPROFILE expansion: %s", got)
+	}
+	plain := filepath.Join(t.TempDir(), "my downloads")
+	if _, err := ExpandSaveDir(plain); err != nil {
+		t.Fatalf("plain absolute user dir must stay allowed: %v", err)
+	}
+	// Windows system trees rejected, other-drive download folder allowed
+	// (unit-level: D:\ is not absolute on this OS).
+	if !isSensitiveSaveDir(`C:\Windows\System32\dl`) ||
+		!isSensitiveSaveDir(`D:\Program Files\dl`) ||
+		isSensitiveSaveDir(`D:\Downloads\视频号`) ||
+		isSensitiveSaveDir(`C:\Users\x\Videos`) {
+		t.Fatal("windows sensitive-dir classification wrong")
+	}
+	// Symlink into a sensitive dir is caught via resolution.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink("/etc", link); err == nil {
+		if _, err := ExpandSaveDir(filepath.Join(link, "wcd-x")); err == nil {
+			t.Fatal("symlink into /etc must be rejected")
+		}
+	}
+}
+
+func TestTaskMetaPruneAndCap(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.mu.Lock()
+	s.taskMeta = map[string]*taskMeta{}
+	for i := 0; i < maxTaskMeta+10; i++ {
+		id := fmt.Sprintf("t%d", i)
+		s.taskMeta[id] = &taskMeta{createdAt: time.Now()}
+		s.taskMetaOrder = append(s.taskMetaOrder, id)
+	}
+	s.pruneTaskMetaLocked(nil)
+	if len(s.taskMeta) != maxTaskMeta || len(s.taskMetaOrder) != maxTaskMeta {
+		t.Fatalf("cap: meta=%d order=%d", len(s.taskMeta), len(s.taskMetaOrder))
+	}
+	if _, ok := s.taskMeta["t0"]; ok {
+		t.Fatal("oldest meta must be evicted first")
+	}
+	// Live-set pruning drops vanished tasks and syncs order.
+	s.pruneTaskMetaLocked(map[string]bool{"t9999": true})
+	if len(s.taskMeta) != 0 || len(s.taskMetaOrder) != 0 {
+		t.Fatalf("live prune: meta=%d order=%d", len(s.taskMeta), len(s.taskMetaOrder))
+	}
+	s.mu.Unlock()
+	// taskViews prunes meta whose task no manager lists.
+	s.mu.Lock()
+	s.taskMeta["ghost"] = &taskMeta{}
+	s.taskMetaOrder = []string{"ghost"}
+	s.mu.Unlock()
+	_ = s.taskViews()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.taskMeta) != 0 {
+		t.Fatal("taskViews must prune ghost meta")
+	}
+}
+
+func TestCertUninstallKeepsFilesOnTrustFailure(t *testing.T) {
+	s, h := newTestServer(t)
+	if code, _ := doReq(t, h, "POST", "/api/proxy/start", "{}"); code != 200 {
+		t.Fatalf("start %d", code)
+	}
+	s.removeTrustFn = func(*cert.CA) error { return errors.New("store locked") }
+	if code, _ := doReq(t, h, "POST", "/api/cert/uninstall", "{}"); code == 200 {
+		t.Fatal("trust failure must not report success")
+	}
+	// ca.crt kept so the fingerprint survives for a retry.
+	if _, err := os.Stat(filepath.Join(s.CADir, "ca.crt")); err != nil {
+		t.Fatalf("ca.crt must be kept after trust failure: %v", err)
+	}
+	s.removeTrustFn = func(*cert.CA) error { return nil }
+	if code, out := doReq(t, h, "POST", "/api/cert/uninstall", "{}"); code != 200 || out["ca_exists"] != false {
+		t.Fatalf("retry uninstall: %d %+v", code, out)
+	}
+	// Uninstall with no CA files at all is an honest no-op success
+	// (fake removeTrustFn stands in for the store check).
+	if code, out := doReq(t, h, "POST", "/api/cert/uninstall", "{}"); code != 200 || out["ok"] != true {
+		t.Fatalf("uninstall with no CA: %d %+v", code, out)
 	}
 }

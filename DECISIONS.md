@@ -26,6 +26,18 @@
   热更新与清单强制验签；此前外置规则一律拒绝、用内置规则。
 - Mac FFmpeg pending-pin = fail-closed：evermeet/osxexperts 两架构
   哈希未在发版机核对钉入前，Mac 包禁止发布，不用 Intel 版冒充原生。
+- 许可证口径（2027-01-01 docx 审计整合，M-07）：本项目暂定专有/
+  保留所有权利（根目录 LICENSE），**开源许可证待用户确认**——用户
+  未决定前不得擅自 MIT/GPL 授权本项目；如需改开源由用户定后再换
+  LICENSE。第三方组件按各自许可证：FFmpeg GPL-3.0-or-later、
+  aria2c GPL-2.0-or-later、Qt LGPL-3.0-or-later，许可证文本与源码
+  获取汇总于 NOTICE，随包分发（构建脚本复制 LICENSE/NOTICE，
+  FFmpeg GPL 全文在 ffmpeg/LICENSE）。合规提示三处一致：README
+  文首、界面首次启动一次性弹窗、SECURITY.md 报告渠道（GitHub
+  私密漏洞报告/Issues，不公布个人邮箱）。
+- CI 供应链（2027-01-01，H-05/L-05）：workflow 输入一律经 env
+  传入 + 严格校验，不内联插值进脚本；Actions 固定 40 位 commit
+  SHA（GitHub API 核实，注释保留大版本），升级时重新核实 SHA。
 
 ## 原型结论（本机已验）
 - ISAAC64 原生解密与公开向量一致；下载→解密→提取音频端到端通（构造样本）。

@@ -1,0 +1,25 @@
+# Dependabot: keep the SHA-pinned Actions and the Go module current.
+# Actions are pinned to full commit SHAs in the workflows; Dependabot
+# understands SHA pins with a trailing version comment and proposes
+# bumps as PRs (review the new SHA before merging, never auto-merge).
+# core/go.mod currently has zero external dependencies (stdlib only);
+# the gomod entry is here so the first future dependency is covered
+# from day one. tools/*.py is stdlib-only with no pip manifest, so
+# there is deliberately no pip ecosystem entry yet; add one together
+# with a requirements file if a Python dependency ever appears.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+  - package-ecosystem: gomod
+    directory: /core
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps

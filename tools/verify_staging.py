@@ -85,11 +85,19 @@ def main():
             problems.append(f"empty: {rel}")
 
     manifest = []
-    for dirpath, _dirs, files in os.walk(base):
+    for dirpath, dirs, files in os.walk(base):
+        for d in dirs:
+            if os.path.islink(os.path.join(dirpath, d)):
+                problems.append(f"symlink in staging: "
+                                f"{os.path.relpath(os.path.join(dirpath, d), base)}")
         for name in sorted(files):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, base)
-            if name in FORBIDDEN_NAMES or name.endswith(FORBIDDEN_SUFFIXES):
+            if os.path.islink(path):
+                problems.append(f"symlink in staging: {rel}")
+                continue
+            if name.lower() in FORBIDDEN_NAMES or \
+                    name.lower().endswith(FORBIDDEN_SUFFIXES):
                 problems.append(f"forbidden file in staging: {rel}")
             h = hashlib.sha256()
             with open(path, "rb") as f:

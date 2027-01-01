@@ -13,14 +13,21 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +42,7 @@ import (
 	"wcd/internal/ffmpeg"
 	"wcd/internal/proxy"
 	"wcd/internal/rules"
+	"wcd/internal/safehttp"
 	"wcd/internal/update"
 )
 
@@ -75,6 +83,10 @@ type Server struct {
 	// ProxyPort is the default capture proxy port (0 = random) when a start
 	// request does not specify one.
 	ProxyPort int
+	// MaxInflight caps concurrent API handlers (0 = 64; health exempt).
+	// Excess requests fail fast with 503 CONCURRENCY_LIMIT instead of
+	// piling up behind slow OS operations (trust install, update check).
+	MaxInflight int
 
 	// Injectable OS operations (tests); nil uses the real implementations.
 	installTrustFn   func(*cert.CA) error
@@ -90,10 +102,18 @@ type Server struct {
 	managers       map[string]*download.Manager // by cleaned save dir
 	managerOrder   []string
 	taskMeta       map[string]*taskMeta // by API task id
+	taskMetaOrder  []string             // insertion order, for cap eviction
 	ffmpegVerCache string
+	inflight       *safehttp.Limiter
 }
 
+const (
+	maxTaskMeta = 512 // cap: oldest meta evicted beyond this
+	maxManagers = 32  // cap: idle non-default managers evicted beyond this
+)
+
 type taskMeta struct {
+	createdAt      time.Time
 	saveDir        string
 	quality        string // requested
 	qualityApplied string
@@ -134,19 +154,242 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// wrap enforces the per-run token (constant-time) and the HTTP method.
+// isLoopbackHost reports whether a Host header names this machine:
+// localhost or a loopback IP, with or without a port. Anything else
+// (including empty and DNS names that merely resolve here) is rejected —
+// this is the DNS-rebinding guard for the loopback API.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// Error codes are the stable machine-readable half of the API contract
+// (docs/LOCAL_API_CONTRACT.md). Every response carries the unified
+// envelope {ok, code, message, data, request_id} AND the legacy fields
+// Qt already parses (ok/error/message/version + payload at top level),
+// so old and new clients read the same response. Codes never change
+// meaning; new failures get new codes, never recycled ones.
+const (
+	CodeOK                = "OK"
+	CodeInvalidArgument   = "INVALID_ARGUMENT"
+	CodeUnauthorized      = "UNAUTHORIZED"
+	CodeForbiddenHost     = "FORBIDDEN_HOST"
+	CodeForbiddenOrigin   = "FORBIDDEN_ORIGIN"
+	CodeCoreNotConfigured = "CORE_NOT_CONFIGURED"
+	CodeNotFound          = "NOT_FOUND"
+	CodeMethodNotAllowed  = "METHOD_NOT_ALLOWED"
+	CodeUnsupportedMedia  = "UNSUPPORTED_MEDIA_TYPE"
+	CodeStateError        = "STATE_ERROR"
+	CodeUpstreamError     = "UPSTREAM_ERROR"
+	CodeConcurrencyLimit  = "CONCURRENCY_LIMIT"
+	CodeInternal          = "INTERNAL"
+)
+
+func codeForStatus(status int) string {
+	switch status {
+	case http.StatusOK:
+		return CodeOK
+	case http.StatusBadRequest:
+		return CodeInvalidArgument
+	case http.StatusUnauthorized:
+		return CodeUnauthorized
+	case http.StatusForbidden:
+		return CodeForbiddenHost
+	case http.StatusNotFound:
+		return CodeNotFound
+	case http.StatusMethodNotAllowed:
+		return CodeMethodNotAllowed
+	case http.StatusUnsupportedMediaType:
+		return CodeUnsupportedMedia
+	case http.StatusBadGateway:
+		return CodeUpstreamError
+	case http.StatusServiceUnavailable:
+		return CodeConcurrencyLimit
+	default:
+		return CodeInternal
+	}
+}
+
+func newRequestID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	return "req-" + hex.EncodeToString(b)
+}
+
+// envelopeWriter buffers one JSON response so wrap can dual-write the
+// unified envelope around whatever legacy shape the handler produced
+// (map or struct) without changing any legacy field. Responses are
+// small control-plane JSON; nothing streams through this API.
+type envelopeWriter struct {
+	http.ResponseWriter
+	status    int
+	body      bytes.Buffer
+	requestID string
+}
+
+func (e *envelopeWriter) WriteHeader(status int) {
+	if e.status == 0 {
+		e.status = status
+	}
+}
+
+func (e *envelopeWriter) Write(b []byte) (int, error) {
+	if e.status == 0 {
+		e.status = http.StatusOK
+	}
+	return e.body.Write(b)
+}
+
+// flush merges the envelope into the buffered JSON object and writes
+// the real response. Non-object bodies pass through untouched.
+func (e *envelopeWriter) flush() {
+	status := e.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	code := e.Header().Get("X-Wcd-Error-Code")
+	e.Header().Del("X-Wcd-Error-Code")
+	e.Header().Set("X-Request-Id", e.requestID)
+	raw := e.body.Bytes()
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		e.ResponseWriter.WriteHeader(status)
+		e.ResponseWriter.Write(raw)
+		return
+	}
+	ok, hasOK := obj["ok"].(bool)
+	if !hasOK {
+		ok = status < 400
+		obj["ok"] = ok
+	}
+	if code == "" {
+		if ok {
+			code = CodeOK
+		} else {
+			code = codeForStatus(status)
+		}
+	}
+	obj["code"] = code
+	if _, exists := obj["message"]; !exists {
+		if msg, isStr := obj["error"].(string); isStr {
+			obj["message"] = msg
+		} else {
+			obj["message"] = ""
+		}
+	}
+	if _, exists := obj["data"]; !exists {
+		data := make(map[string]any, len(obj))
+		for k, v := range obj {
+			switch k {
+			case "ok", "code", "message", "request_id":
+			default:
+				data[k] = v
+			}
+		}
+		obj["data"] = data
+	}
+	obj["request_id"] = e.requestID
+	out, err := json.Marshal(obj)
+	if err != nil {
+		e.ResponseWriter.WriteHeader(status)
+		e.ResponseWriter.Write(raw)
+		return
+	}
+	e.Header().Set("Content-Type", "application/json; charset=utf-8")
+	e.ResponseWriter.WriteHeader(status)
+	e.ResponseWriter.Write(append(out, '\n'))
+}
+
+// originAllowed enforces the browser-origin guard. The Qt client is a
+// native process and sends no Origin; browsers always send one on
+// writes. So: any Origin on a non-GET request is refused outright
+// (a web page must never drive capture/download/shutdown, token or
+// not), cross-site fetches are refused for every method, and GETs
+// tolerate only a loopback Origin (local tooling) or none.
+func originAllowed(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if r.Method != http.MethodGet {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return isLoopbackHost(u.Host)
+}
+
+func (s *Server) limiter() *safehttp.Limiter {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight == nil {
+		n := s.MaxInflight
+		if n <= 0 {
+			n = 64
+		}
+		s.inflight = safehttp.NewLimiter(n)
+	}
+	return s.inflight
+}
+
+// wrap enforces loopback Host, the browser-origin guard, the per-run
+// token (constant-time), the HTTP method and the inflight cap, and
+// dual-writes the unified envelope. Fail-closed: a server built
+// without a token serves nobody (403) instead of everybody.
 func (s *Server) wrap(method string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Token")), []byte(s.Token)) != 1 {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+		ew := &envelopeWriter{ResponseWriter: w, requestID: newRequestID()}
+		defer ew.flush()
+		if !isLoopbackHost(r.Host) {
+			writeErrorCode(ew, http.StatusForbidden, CodeForbiddenHost, "forbidden host")
+			return
+		}
+		if !originAllowed(r) {
+			writeErrorCode(ew, http.StatusForbidden, CodeForbiddenOrigin, "forbidden origin")
+			return
+		}
+		if s.Token == "" {
+			writeErrorCode(ew, http.StatusForbidden, CodeCoreNotConfigured, "core token not configured")
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Token")), []byte(s.Token)) != 1 {
+			writeErrorCode(ew, http.StatusUnauthorized, CodeUnauthorized, "unauthorized")
 			return
 		}
 		if r.Method != method {
-			w.Header().Set("Allow", method)
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed, use "+method)
+			ew.Header().Set("Allow", method)
+			writeErrorCode(ew, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "method not allowed, use "+method)
 			return
 		}
-		h(w, r)
+		if r.URL.Path != "/api/health" {
+			release, ok := s.limiter().TryAcquire()
+			if !ok {
+				ew.Header().Set("Retry-After", "1")
+				writeErrorCode(ew, http.StatusServiceUnavailable, CodeConcurrencyLimit,
+					"核心忙：并发请求已达上限，请稍后重试")
+				return
+			}
+			defer release()
+		}
+		h(ew, r)
 	}
 }
 
@@ -156,7 +399,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// writeError keeps the legacy {ok:false,error,version} shape; the
+// envelope (code/message/data/request_id) is merged by wrap.
 func writeError(w http.ResponseWriter, status int, msg string) {
+	writeErrorCode(w, status, codeForStatus(status), msg)
+}
+
+func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("X-Wcd-Error-Code", code)
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg, "version": Version})
 }
 
@@ -256,6 +506,17 @@ func (s *Server) stateSnapshot() map[string]any {
 	} else {
 		st["cert_trust_known"] = false
 	}
+	// Transaction phase so the UI can show "上次异常残留，待恢复"
+	// instead of guessing from proxy_running alone.
+	if tx, residue, err := proxy.Residue(s.backupPath()); err != nil {
+		st["runtime_phase"] = string(proxy.PhaseFailedManual)
+		st["runtime_residue"] = true
+		st["runtime_error"] = err.Error()
+	} else {
+		st["runtime_phase"] = string(tx.Phase)
+		// A legacy backup during our own active capture is not residue.
+		st["runtime_residue"] = residue && !(sysSet && tx.Phase == proxy.PhaseClean)
+	}
 	return st
 }
 
@@ -321,11 +582,38 @@ func (s *Server) installTrust(ca *cert.CA) error {
 	return ca.InstallTrust()
 }
 
+// removeTrust removes the trust entry identified by the on-disk ca.crt
+// fingerprint (ca may be nil when this session never loaded it, as long
+// as the file exists). ErrTrustUnsupported (no automatic trust on this
+// OS) is not a failure. When no ca.crt exists there is no fingerprint:
+// success only if the store provably has no leftover entry; a leftover
+// same-name entry is reported for manual deletion, never deleted by name.
 func (s *Server) removeTrust(ca *cert.CA) error {
 	if s.removeTrustFn != nil {
 		return s.removeTrustFn(ca)
 	}
-	return ca.RemoveTrust()
+	caPath := filepath.Join(s.CADir, "ca.crt")
+	if _, err := os.Stat(caPath); err == nil {
+		if err := cert.RemoveTrustByCertFile(caPath); err != nil &&
+			!errors.Is(err, cert.ErrTrustUnsupported) {
+			return err
+		}
+		return nil
+	}
+	present, known, detail := detect.TrustPresentIn(s.CADir)
+	switch {
+	case known && !present:
+		return nil
+	case known && present:
+		return fmt.Errorf("本地 ca.crt 已不存在，无法按指纹删除残留信任：%s", detail)
+	default:
+		// Unknown on an OS with automatic trust would be a guess; on
+		// unsupported OSes nothing was auto-installed.
+		if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+			return nil
+		}
+		return fmt.Errorf("无法确认证书信任状态：%s", detail)
+	}
 }
 
 func (s *Server) setSystemProxy(addr string) error {
@@ -402,6 +690,9 @@ func (s *Server) handleProxyStart(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			s.certTrusted = &t
 			s.mu.Unlock()
+			if fp, ferr := cert.FingerprintOfCertFile(ca.CertPath()); ferr == nil {
+				proxy.MarkRuntimeCert(s.backupPath(), fp, true)
+			}
 		}
 	}
 	if wantSysProxy {
@@ -417,6 +708,13 @@ func (s *Server) handleProxyStart(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			s.systemProxySet = true
 			s.mu.Unlock()
+		}
+	}
+	if wantTrust {
+		// Record the trust mutation inside the now-ACTIVE transaction
+		// so repair --restore-all knows everything capture changed.
+		if fp, ferr := cert.FingerprintOfCertFile(ca.CertPath()); ferr == nil {
+			proxy.MarkRuntimeCert(s.backupPath(), fp, true)
 		}
 	}
 	st := s.stateSnapshot()
@@ -438,7 +736,8 @@ func (s *Server) restoreAndStop() error {
 	sysSet := s.systemProxySet
 	s.mu.Unlock()
 	_, backupErr := os.Stat(s.backupPath())
-	if sysSet || backupErr == nil {
+	_, residue, _ := proxy.Residue(s.backupPath())
+	if sysSet || backupErr == nil || residue {
 		if err := s.restoreSystemProxy(); err != nil {
 			return fmt.Errorf("还原系统代理失败（代理保持运行以免断网，请重试或手动还原）: %w", err)
 		}
@@ -490,28 +789,17 @@ func (s *Server) handleCertUninstall(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	ca := s.CA
 	s.mu.Unlock()
-	if ca == nil && statErr == nil {
-		// Files exist but this session never loaded the CA: load (not
-		// regenerate — EnsureCA loads existing material) to remove trust.
-		var err error
-		ca, err = s.ensureCA()
-		if err != nil {
-			errs = append(errs, "加载本地 CA 失败: "+err.Error())
-		}
-	}
-	if ca != nil {
-		if err := s.removeTrust(ca); err != nil {
-			errs = append(errs, "移除系统信任失败: "+err.Error())
-		}
-		if err := ca.Remove(); err != nil {
-			errs = append(errs, "删除本地 CA 文件失败: "+err.Error())
-		}
-	} else if statErr != nil {
-		// No CA files: do NOT EnsureCA (that would generate a fresh CA just
-		// to uninstall it). RemoveTrust operates by common name and needs no
-		// CA material, so a zero CA still removes a leftover trust entry.
-		if err := s.removeTrust(&cert.CA{}); err != nil {
-			errs = append(errs, "移除系统信任失败: "+err.Error())
+	// Trust first, by on-disk fingerprint, whether or not this session
+	// loaded the CA (no EnsureCA: uninstalling must not generate a fresh
+	// CA). Files are deleted only after trust removal succeeds, so a
+	// failure keeps ca.crt and the fingerprint for a retry.
+	if err := s.removeTrust(ca); err != nil {
+		errs = append(errs, "移除系统信任失败（本地 CA 文件保留，可重试）: "+err.Error())
+	} else if statErr == nil || ca != nil {
+		for _, name := range []string{"ca.crt", "ca.key"} {
+			if err := os.Remove(filepath.Join(s.CADir, name)); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, "删除本地 CA 文件失败: "+err.Error())
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -558,6 +846,7 @@ func (s *Server) writeStateError(w http.ResponseWriter, msg string) {
 	st["ok"] = false
 	st["error"] = msg
 	st["version"] = Version
+	w.Header().Set("X-Wcd-Error-Code", CodeStateError)
 	writeJSON(w, http.StatusInternalServerError, st)
 }
 
@@ -705,10 +994,62 @@ func (s *Server) managerFor(dir string) *download.Manager {
 	if m, ok := s.managers[dir]; ok {
 		return m
 	}
+	// Cap managers: evict oldest idle (all tasks terminal) non-default
+	// managers. A manager with running tasks is never evicted; if none
+	// is evictable the cap is exceeded rather than losing live tasks.
+	for len(s.managers) >= maxManagers {
+		evicted := false
+		for i, d := range s.managerOrder {
+			if s.Downloads != nil && d == s.Downloads.Dir {
+				continue
+			}
+			idle := true
+			for _, t := range s.managers[d].Tasks() {
+				if t.Status != "done" && t.Status != "failed" {
+					idle = false
+					break
+				}
+			}
+			if idle {
+				delete(s.managers, d)
+				s.managerOrder = append(s.managerOrder[:i], s.managerOrder[i+1:]...)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			break
+		}
+	}
 	m := download.NewManager(dir, s.FFmpeg)
 	s.managers[dir] = m
 	s.managerOrder = append(s.managerOrder, dir)
 	return m
+}
+
+// pruneTaskMetaLocked drops meta for tasks no manager lists anymore and
+// enforces the cap (oldest first). Caller holds s.mu. live==nil means
+// cap-only pruning (insert path, where the live set is not known).
+func (s *Server) pruneTaskMetaLocked(live map[string]bool) {
+	if live != nil {
+		for id := range s.taskMeta {
+			if !live[id] {
+				delete(s.taskMeta, id)
+			}
+		}
+		kept := s.taskMetaOrder[:0]
+		for _, id := range s.taskMetaOrder {
+			if _, ok := s.taskMeta[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		s.taskMetaOrder = kept
+	}
+	for len(s.taskMeta) > maxTaskMeta && len(s.taskMetaOrder) > 0 {
+		oldest := s.taskMetaOrder[0]
+		s.taskMetaOrder = s.taskMetaOrder[1:]
+		delete(s.taskMeta, oldest)
+	}
 }
 
 func (s *Server) allManagers() []struct {
@@ -745,6 +1086,7 @@ func (s *Server) allManagers() []struct {
 // rate is reported, never an invented byte rate.
 func (s *Server) taskViews() []taskView {
 	now := time.Now()
+	live := map[string]bool{}
 	var views []taskView
 	for mi, entry := range s.allManagers() {
 		for _, t := range entry.mgr.Tasks() {
@@ -752,6 +1094,7 @@ func (s *Server) taskViews() []taskView {
 			if mi > 0 {
 				id = fmt.Sprintf("%s@%d", t.ID, mi) // ids repeat across managers
 			}
+			live[id] = true
 			v := taskView{
 				ID: id, Title: t.Title, Mode: string(t.Mode), Status: t.Status,
 				Progress: t.Progress, Error: t.Error, CreatedAt: t.CreatedAt,
@@ -795,6 +1138,9 @@ func (s *Server) taskViews() []taskView {
 			views = append(views, v)
 		}
 	}
+	s.mu.Lock()
+	s.pruneTaskMetaLocked(live) // meta for vanished tasks does not accumulate
+	s.mu.Unlock()
 	sort.SliceStable(views, func(i, j int) bool { return views[i].CreatedAt.Before(views[j].CreatedAt) })
 	if views == nil {
 		views = []taskView{}
@@ -811,8 +1157,171 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 
 // ---- download: quality really selects a spec; save_dir validated ----
 
-// ExpandSaveDir expands "~"/"~/" and environment variables, requires an
-// absolute path, creates it, and verifies it is a writable directory.
+// saveDirEnvWhitelist is the only set of environment variables expanded
+// in a save dir. Arbitrary $VAR/%VAR% expansion would let a request probe
+// or create directories anywhere the process can reach (e.g. via a
+// credential-bearing variable); these are the user-profile locations a
+// download folder legitimately lives under.
+var saveDirEnvWhitelist = map[string]bool{
+	"HOME": true, "USERPROFILE": true, "APPDATA": true,
+	"LOCALAPPDATA": true, "TEMP": true, "TMP": true,
+}
+
+// expandSaveDirVars expands ~ and whitelisted $VAR/${VAR}/%VAR%
+// references. Any other variable reference is an error, not a silent
+// empty expansion. Tradeoff: a user-chosen absolute path needs no
+// expansion and is unaffected (D:\Downloads, /mnt/data/videos, ...);
+// only variable-driven paths are constrained, plus the sensitive-dir
+// rejection in ExpandSaveDir. UNC/device paths are rejected because
+// probing them can leak SMB credentials / hang on network timeouts —
+// a mapped drive letter is the supported way to save to a share.
+func expandSaveDirVars(dir string) (string, error) {
+	if dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", fmt.Errorf("无法确定用户主目录，不能展开 ~")
+		}
+		dir = filepath.Join(home, dir[1:])
+	} else if strings.HasPrefix(dir, "~") {
+		return "", fmt.Errorf("不支持 ~user 形式的保存目录: %s", dir)
+	}
+	var out strings.Builder
+	for i := 0; i < len(dir); {
+		c := dir[i]
+		if c == '%' {
+			j := strings.IndexByte(dir[i+1:], '%')
+			if j < 0 {
+				return "", fmt.Errorf("保存目录含未闭合的 %%变量%%: %s", dir)
+			}
+			name := dir[i+1 : i+1+j]
+			v, err := saveDirEnvValue(name)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(v)
+			i += j + 2
+			continue
+		}
+		if c == '$' {
+			rest := dir[i+1:]
+			var name string
+			var consumed int
+			if strings.HasPrefix(rest, "{") {
+				j := strings.IndexByte(rest, '}')
+				if j < 0 {
+					return "", fmt.Errorf("保存目录含未闭合的 ${变量}: %s", dir)
+				}
+				name, consumed = rest[1:j], j+2
+			} else {
+				j := 0
+				for j < len(rest) && (rest[j] == '_' ||
+					rest[j] >= 'a' && rest[j] <= 'z' ||
+					rest[j] >= 'A' && rest[j] <= 'Z' ||
+					rest[j] >= '0' && rest[j] <= '9') {
+					j++
+				}
+				if j == 0 {
+					return "", fmt.Errorf("保存目录含非法 $ 引用: %s", dir)
+				}
+				name, consumed = rest[:j], j+1
+			}
+			v, err := saveDirEnvValue(name)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(v)
+			i += consumed
+			continue
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String(), nil
+}
+
+func saveDirEnvValue(name string) (string, error) {
+	if !saveDirEnvWhitelist[strings.ToUpper(name)] {
+		return "", fmt.Errorf("保存目录只允许展开 ~ 与 %%USERPROFILE%%/$HOME 等用户目录变量，不允许 $%s", name)
+	}
+	v := os.Getenv(strings.ToUpper(name))
+	if v == "" && strings.EqualFold(name, "HOME") {
+		v, _ = os.UserHomeDir()
+	}
+	if v == "" {
+		return "", fmt.Errorf("环境变量 %s 未设置，不能展开保存目录", name)
+	}
+	return v, nil
+}
+
+// isSensitiveSaveDir rejects OS/system locations and credential stores.
+// It is applied to the cleaned path and to its symlink-resolved form, so
+// a link into /etc or C:\Windows is caught too. Ordinary user locations
+// (home subfolders, other drives, /mnt, /media, /Volumes) stay allowed.
+func isSensitiveSaveDir(dir string) bool {
+	// Normalize separators/case for prefix checks on both OS families.
+	norm := strings.ToLower(strings.ReplaceAll(dir, `\`, "/"))
+	norm = strings.TrimSuffix(norm, "/")
+	if norm == "" || norm == "/" {
+		return true
+	}
+	// Drive root (c:) or bare volume.
+	if len(norm) == 2 && norm[1] == ':' {
+		return true
+	}
+	for _, comp := range strings.Split(norm, "/") {
+		switch comp {
+		case ".ssh", ".gnupg", ".aws", ".wcd":
+			return true // credential / CA-key stores, wherever they live
+		}
+	}
+	unixPrefixes := []string{
+		"/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev",
+		"/root", "/system", "/library", "/private/etc", "/private/var/db",
+	}
+	for _, pre := range unixPrefixes {
+		if norm == pre || strings.HasPrefix(norm, pre+"/") {
+			return true
+		}
+	}
+	// Windows system trees on any drive: c:/windows, d:/program files...
+	if len(norm) > 3 && norm[1] == ':' && norm[2] == '/' {
+		rest := norm[3:]
+		for _, pre := range []string{
+			"windows", "program files", "program files (x86)",
+			"programdata", "system volume information", "recovery", "$recycle.bin",
+		} {
+			if rest == pre || strings.HasPrefix(rest, pre+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolvedSaveDir resolves symlinks in the longest existing ancestor and
+// rejoins the not-yet-created remainder, for the sensitive-dir check.
+func resolvedSaveDir(dir string) string {
+	rest := ""
+	cur := dir
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if rest == "" {
+				return resolved
+			}
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return dir
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// ExpandSaveDir expands "~"/whitelisted user-dir variables, requires an
+// absolute, non-sensitive path, creates it, and verifies it is a writable
+// directory.
 func ExpandSaveDir(raw string) (string, error) {
 	dir := strings.TrimSpace(raw)
 	if dir == "" {
@@ -821,23 +1330,29 @@ func ExpandSaveDir(raw string) (string, error) {
 	if strings.ContainsRune(dir, '\x00') {
 		return "", fmt.Errorf("保存目录含非法字符")
 	}
-	if dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", fmt.Errorf("无法确定用户主目录，不能展开 ~")
-		}
-		dir = filepath.Join(home, dir[1:])
+	if strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, "//") {
+		return "", fmt.Errorf("保存目录不支持 UNC/设备路径，请用映射盘符或本地绝对路径: %s", raw)
 	}
-	dir = os.ExpandEnv(dir)
+	dir, err := expandSaveDirVars(dir)
+	if err != nil {
+		return "", err
+	}
 	if !filepath.IsAbs(dir) {
 		return "", fmt.Errorf("保存目录必须是绝对路径或以 ~/ 开头: %s", raw)
 	}
 	dir = filepath.Clean(dir)
+	if isSensitiveSaveDir(dir) || isSensitiveSaveDir(resolvedSaveDir(dir)) {
+		return "", fmt.Errorf("保存目录不能是系统/敏感目录: %s", dir)
+	}
 	if fi, err := os.Stat(dir); err == nil && !fi.IsDir() {
 		return "", fmt.Errorf("保存目录已存在且不是文件夹: %s", dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("创建保存目录失败: %w", err)
+	}
+	// Re-check after creation (symlink swapped in meanwhile).
+	if isSensitiveSaveDir(resolvedSaveDir(dir)) {
+		return "", fmt.Errorf("保存目录不能是系统/敏感目录: %s", dir)
 	}
 	probe, err := os.CreateTemp(dir, ".wcd-write-test-*")
 	if err != nil {
@@ -983,10 +1498,15 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if s.taskMeta == nil {
 		s.taskMeta = map[string]*taskMeta{}
 	}
+	if _, exists := s.taskMeta[apiID]; !exists {
+		s.taskMetaOrder = append(s.taskMetaOrder, apiID)
+	}
 	s.taskMeta[apiID] = &taskMeta{
-		saveDir: saveDir, quality: body.Quality, qualityApplied: applied,
+		createdAt: time.Now(),
+		saveDir:   saveDir, quality: body.Quality, qualityApplied: applied,
 		totalBytes: totalBytes,
 	}
+	s.pruneTaskMetaLocked(nil)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "version": Version, "id": apiID, "task_id": apiID,

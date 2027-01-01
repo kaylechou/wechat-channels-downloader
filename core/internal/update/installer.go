@@ -16,11 +16,13 @@ package update
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -41,6 +43,9 @@ type InstallResult struct {
 func InstallComponent(ctx context.Context, comp *Component, asset *ComponentAsset, installRoot string) (*InstallResult, error) {
 	if comp == nil || asset == nil {
 		return nil, fmt.Errorf("组件或资产为空")
+	}
+	if !validComponentID(comp.ID) {
+		return nil, fmt.Errorf("组件 id 不合法: %q", comp.ID)
 	}
 	if err := asset.Validate(); err != nil {
 		return nil, err
@@ -84,7 +89,14 @@ func InstallComponent(ctx context.Context, comp *Component, asset *ComponentAsse
 
 	smokeOut := ""
 	if len(asset.SmokeArgs) > 0 {
-		exe := filepath.Join(stage, filepath.FromSlash(files[0]))
+		// Locate the component executable by name, never files[0]:
+		// sorted order puts LICENSE before ffmpeg.exe, and smoke-
+		// running a licence file fails every real install.
+		exeRel, err := pickSmokeExecutable(comp.ID, files)
+		if err != nil {
+			return nil, err
+		}
+		exe := filepath.Join(stage, filepath.FromSlash(exeRel))
 		smokeOut, err = runSmoke(ctx, exe, asset.SmokeArgs)
 		if err != nil {
 			return nil, fmt.Errorf("新组件冒烟失败，已保留旧版: %w", err)
@@ -120,6 +132,9 @@ func InstallComponent(ctx context.Context, comp *Component, asset *ComponentAsse
 
 // RollbackComponent restores installRoot/<id>.bak over the current install.
 func RollbackComponent(installRoot, id string) error {
+	if !validComponentID(id) {
+		return fmt.Errorf("组件 id 不合法: %q", id)
+	}
 	dest := filepath.Join(installRoot, id)
 	bak := dest + ".bak"
 	if _, err := os.Stat(bak); err != nil {
@@ -140,14 +155,109 @@ func RollbackComponent(installRoot, id string) error {
 	return nil
 }
 
-const (
-	maxZipEntries   = 512
-	maxExtractBytes = 1 << 30 // 1 GiB total extracted, zip-bomb guard
+// Extraction limits. Vars (not consts) so tests can shrink them;
+// production code never reassigns them.
+var (
+	maxZipEntries       = 512
+	maxExtractFileBytes = int64(512 << 20) // per-file cap
+	maxExtractBytes     = int64(1 << 30)   // total extracted, zip-bomb guard
 )
 
+// knownExecutables are component binary base names (without .exe) that
+// get 0755 and are eligible as the smoke-test target.
+var knownExecutables = []string{
+	"ffmpeg", "ffprobe", "aria2c", "wcd", "wechatchannelsdownloader",
+}
+
+func isKnownExecutable(base string) bool {
+	name := strings.ToLower(base)
+	name = strings.TrimSuffix(name, ".exe")
+	for _, k := range knownExecutables {
+		if name == k {
+			return true
+		}
+	}
+	return false
+}
+
+func isDocFile(base string) bool {
+	name := strings.ToLower(base)
+	switch path.Ext(name) {
+	case ".txt", ".md", ".json", ".license", ".rst":
+		return true
+	}
+	stem := strings.TrimSuffix(name, path.Ext(name))
+	switch stem {
+	case "license", "licence", "copying", "readme", "notice", "authors", "changelog":
+		return true
+	}
+	return false
+}
+
+// extractPerm decides the mode for an extracted file: documents and
+// licences 0644, known executables / .exe / members carrying an exec
+// bit 0755, everything else 0644. Setuid/setgid/sticky bits from the
+// archive are never honoured.
+func extractPerm(destRel string, memberMode os.FileMode) os.FileMode {
+	base := path.Base(destRel)
+	if isDocFile(base) {
+		return 0o644
+	}
+	if isKnownExecutable(base) || strings.HasSuffix(strings.ToLower(base), ".exe") ||
+		memberMode&0o111 != 0 {
+		return 0o755
+	}
+	return 0o644
+}
+
+// pickSmokeExecutable finds the file to smoke-run: the component's own
+// binary first (ffmpeg -> ffmpeg[.exe], aria2c -> aria2c[.exe]), then
+// any known executable, then any .exe. Documents are never candidates.
+// No candidate is an explicit error naming what was extracted.
+func pickSmokeExecutable(compID string, files []string) (string, error) {
+	match := func(want string) string {
+		for _, f := range files {
+			base := strings.ToLower(path.Base(f))
+			if base == want || base == want+".exe" {
+				return f
+			}
+		}
+		return ""
+	}
+	if f := match(strings.ToLower(compID)); f != "" {
+		return f, nil
+	}
+	for _, k := range knownExecutables {
+		if f := match(k); f != "" {
+			return f, nil
+		}
+	}
+	for _, f := range files {
+		if strings.HasSuffix(strings.ToLower(f), ".exe") && !isDocFile(path.Base(f)) {
+			return f, nil
+		}
+	}
+	return "", fmt.Errorf("提取文件里找不到可冒烟的可执行文件（组件 %s，文件 %v）", compID, files)
+}
+
+// stageDest joins destRel under stage, rejecting anything escaping it.
+func stageDest(stage, destRel string) (string, error) {
+	if !validExtractPath(destRel) {
+		return "", fmt.Errorf("提取路径非法: %q", destRel)
+	}
+	dest := filepath.Join(stage, filepath.FromSlash(destRel))
+	if !strings.HasPrefix(dest, filepath.Clean(stage)+string(os.PathSeparator)) {
+		return "", fmt.Errorf("提取路径越界: %q", destRel)
+	}
+	return dest, nil
+}
+
 // extractZipAllowlist extracts only the members named in extract
-// (member -> relative dest). Path traversal, absolute paths, symlinks and
-// oversize content are rejected; unlisted members are never written.
+// (member -> relative dest). Path traversal, absolute paths, symlinks,
+// special files, duplicate members/dests and oversize content are
+// rejected; unlisted members are never written. Sizes are counted from
+// the actual streamed bytes — the ZIP header's UncompressedSize is
+// attacker-controlled and never trusted for the limits.
 func extractZipAllowlist(archivePath, stage string, extract map[string]string) ([]string, error) {
 	r, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -155,29 +265,30 @@ func extractZipAllowlist(archivePath, stage string, extract map[string]string) (
 	}
 	defer r.Close()
 	if len(r.File) > maxZipEntries {
-		return nil, fmt.Errorf("归档条目过多")
+		return nil, fmt.Errorf("归档条目过多（%d > %d）", len(r.File), maxZipEntries)
 	}
 	var total int64
 	found := map[string]bool{}
+	seenDest := map[string]bool{}
 	var files []string
 	for _, f := range r.File {
 		destRel, ok := extract[f.Name]
 		if !ok {
 			continue
 		}
-		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("归档含符号链接，拒绝: %s", f.Name)
+		if found[f.Name] {
+			return nil, fmt.Errorf("归档含重复条目，拒绝: %s", f.Name)
 		}
-		if f.UncompressedSize64 > maxExtractBytes {
-			return nil, fmt.Errorf("归档成员过大: %s", f.Name)
+		if seenDest[destRel] {
+			return nil, fmt.Errorf("提取目标重复，拒绝: %s", destRel)
 		}
-		total += int64(f.UncompressedSize64)
-		if total > maxExtractBytes {
-			return nil, fmt.Errorf("归档解压总量超过上限")
+		mode := f.FileInfo().Mode()
+		if mode&os.ModeSymlink != 0 || mode&os.ModeType != 0 {
+			return nil, fmt.Errorf("归档含符号链接/特殊文件，拒绝: %s", f.Name)
 		}
-		dest := filepath.Join(stage, filepath.FromSlash(destRel))
-		if !strings.HasPrefix(dest, filepath.Clean(stage)+string(os.PathSeparator)) {
-			return nil, fmt.Errorf("提取路径越界: %s", destRel)
+		dest, err := stageDest(stage, destRel)
+		if err != nil {
+			return nil, err
 		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return nil, err
@@ -186,21 +297,40 @@ func extractZipAllowlist(archivePath, stage string, extract map[string]string) (
 		if err != nil {
 			return nil, err
 		}
-		out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+		perm := extractPerm(destRel, mode)
+		out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 		if err != nil {
 			rc.Close()
 			return nil, err
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, maxExtractBytes+1))
+		// Stream at most the tighter of the per-file and remaining
+		// total budget (+1 to detect overflow) and count actual bytes.
+		budget := maxExtractFileBytes
+		if rem := maxExtractBytes - total; rem < budget {
+			budget = rem
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(rc, budget+1))
 		rc.Close()
 		closeErr := out.Close()
-		if copyErr != nil {
-			return nil, copyErr
+		if copyErr != nil || closeErr != nil || n > budget {
+			os.Remove(dest) // never leave a partial/oversize file behind
+			switch {
+			case n > budget:
+				return nil, fmt.Errorf("归档成员解压超过上限（单文件 %d / 总量 %d 字节）: %s",
+					maxExtractFileBytes, maxExtractBytes, f.Name)
+			case copyErr != nil:
+				return nil, copyErr
+			default:
+				return nil, closeErr
+			}
 		}
-		if closeErr != nil {
-			return nil, closeErr
+		if err := os.Chmod(dest, perm); err != nil {
+			os.Remove(dest)
+			return nil, err
 		}
+		total += n
 		found[f.Name] = true
+		seenDest[destRel] = true
 		files = append(files, destRel)
 	}
 	for member := range extract {
@@ -217,15 +347,40 @@ func installRaw(archivePath, stage string, extract map[string]string) ([]string,
 		return nil, fmt.Errorf("raw 资产必须恰好映射一个文件")
 	}
 	for _, destRel := range extract {
-		dest := filepath.Join(stage, filepath.FromSlash(destRel))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return nil, err
-		}
-		data, err := os.ReadFile(archivePath)
+		dest, err := stageDest(stage, destRel)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(dest, data, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return nil, err
+		}
+		src, err := os.Open(archivePath)
+		if err != nil {
+			return nil, err
+		}
+		perm := extractPerm(destRel, 0)
+		out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+		if err != nil {
+			src.Close()
+			return nil, err
+		}
+		// Stream with the same actual-byte cap as zip extraction
+		// instead of reading the whole archive into memory.
+		n, copyErr := io.Copy(out, io.LimitReader(src, maxExtractFileBytes+1))
+		src.Close()
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil || n > maxExtractFileBytes {
+			os.Remove(dest)
+			if n > maxExtractFileBytes {
+				return nil, fmt.Errorf("raw 资产超过单文件上限 %d 字节", maxExtractFileBytes)
+			}
+			if copyErr != nil {
+				return nil, copyErr
+			}
+			return nil, closeErr
+		}
+		if err := os.Chmod(dest, perm); err != nil {
+			os.Remove(dest)
 			return nil, err
 		}
 		return []string{destRel}, nil
@@ -233,11 +388,35 @@ func installRaw(archivePath, stage string, extract map[string]string) ([]string,
 	return nil, fmt.Errorf("raw 资产映射为空")
 }
 
+// cappedBuffer keeps at most limit bytes of smoke output so a spewing
+// binary cannot exhaust memory; excess is counted and discarded.
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if rem := c.limit - c.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			c.buf.Write(p[:rem])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 func runSmoke(ctx context.Context, exe string, args []string) (string, error) {
 	smokeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(smokeCtx, exe, args...).CombinedOutput()
-	text := strings.TrimSpace(string(out))
+	cmd := exec.CommandContext(smokeCtx, exe, args...)
+	// Don't hang past the timeout on grandchildren holding the pipes.
+	cmd.WaitDelay = 2 * time.Second
+	out := &cappedBuffer{limit: 64 << 10}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	err := cmd.Run()
+	text := strings.TrimSpace(out.buf.String())
 	if len(text) > 2000 {
 		text = text[:2000]
 	}

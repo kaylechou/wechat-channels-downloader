@@ -29,18 +29,37 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wcd/internal/capture"
 	"wcd/internal/cert"
 	"wcd/internal/rules"
+	"wcd/internal/safehttp"
 )
 
 const (
-	maxInspectBytes  = 8 << 20
+	// maxInspectBytes caps the buffered JSON inspection copy. The cap
+	// alone is not a memory bound under concurrency, so inspections are
+	// additionally limited to maxInspectConcurrent at a time (worst case
+	// ~4x8MiB buffered plus one decompressed copy each); responses that
+	// cannot get an inspection slot are streamed uninspected instead of
+	// being buffered.
+	maxInspectBytes      = 8 << 20
+	maxInspectConcurrent = 4
+	// defaultMaxConns bounds simultaneous client connections. Beyond it
+	// new connections are refused immediately with 503 (never queued),
+	// so a local process cannot exhaust file descriptors/goroutines.
+	defaultMaxConns = 128
+	// maxPooledHosts bounds the per-host upstream Transport pool.
+	maxPooledHosts   = 64
 	handshakeTimeout = 30 * time.Second
 	headerTimeout    = 60 * time.Second
 	tunnelGrace      = 60 * time.Second
+	// streamIdleTimeout cancels an upstream transfer (or tunnel) with
+	// no bytes moving for this long; progress resets it, so long media
+	// streams are unaffected while stalled ones cannot pin a slot.
+	streamIdleTimeout = 5 * time.Minute
 )
 
 type Server struct {
@@ -48,17 +67,23 @@ type Server struct {
 	Rules *rules.Rules
 	Store *capture.Store
 	Log   *log.Logger
+	// MaxConns caps simultaneous client connections (0 = 128).
+	// Connections beyond the cap get an immediate 503 and are closed.
+	MaxConns int
 
 	// Test hooks (unexported; production leaves them nil): dialOverride
 	// replaces the SSRF-safe dialer, upstreamTLS overrides upstream TLS.
 	dialOverride func(ctx context.Context, network, addr string) (net.Conn, error)
 	upstreamTLS  *tls.Config
 
-	mu     sync.Mutex
-	ln     net.Listener
-	conns  map[net.Conn]struct{}
-	hits   int
-	lastAt time.Time
+	mu         sync.Mutex
+	ln         net.Listener
+	conns      map[net.Conn]struct{}
+	sem        chan struct{}
+	inspectSem chan struct{}
+	transports map[string]*http.Transport
+	hits       int
+	lastAt     time.Time
 }
 
 func (s *Server) Addr() string {
@@ -104,21 +129,41 @@ func (s *Server) Start(port int) error {
 	if s.conns == nil {
 		s.conns = map[net.Conn]struct{}{}
 	}
+	maxConns := s.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxConns
+	}
+	if s.sem == nil || (cap(s.sem) != maxConns && len(s.sem) == 0) {
+		s.sem = make(chan struct{}, maxConns)
+	}
+	if s.inspectSem == nil {
+		s.inspectSem = make(chan struct{}, maxInspectConcurrent)
+	}
+	sem := s.sem
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			select {
+			case sem <- struct{}{}:
+			default: // at capacity: refuse immediately, never queue
+				conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				writeStatus(conn, http.StatusServiceUnavailable, "Service Unavailable")
+				conn.Close()
+				continue
+			}
 			s.mu.Lock()
 			if s.ln != ln { // stopped meanwhile
 				s.mu.Unlock()
+				<-sem
 				conn.Close()
 				return
 			}
 			s.conns[conn] = struct{}{}
 			s.mu.Unlock()
-			go s.handle(conn)
+			go s.handle(conn, sem)
 		}
 	}()
 	return nil
@@ -134,7 +179,12 @@ func (s *Server) Stop() error {
 		conns = append(conns, c)
 	}
 	s.conns = map[net.Conn]struct{}{}
+	transports := s.transports
+	s.transports = nil
 	s.mu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
 	var err error
 	if ln != nil {
 		err = ln.Close()
@@ -152,22 +202,141 @@ func (s *Server) dial(ctx context.Context, network, addr string) (net.Conn, erro
 	return rules.SafeDialContext(ctx, network, addr)
 }
 
-func (s *Server) upstreamTransport() *http.Transport {
+func (s *Server) newUpstreamTransport() *http.Transport {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if s.upstreamTLS != nil {
 		tlsCfg = s.upstreamTLS.Clone()
 	}
-	return &http.Transport{
-		DialContext:           s.dial,
-		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ExpectContinueTimeout: 5 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   4,
-		DisableCompression:    true, // keep Content-Encoding truthful for inspect/streaming
-		Proxy:                 nil,  // never chain through env proxies
+	// Shared safehttp factory shape; s.dial is the SSRF-checked dialer
+	// (SafeDialContext in production, test override in tests) and the
+	// per-host pool is larger because this transport is pooled per
+	// upstream host. Compression stays off so Content-Encoding remains
+	// truthful for inspect/streaming.
+	return safehttp.NewTransport(safehttp.Options{
+		DialContext:        s.dial,
+		TLSClientConfig:    tlsCfg,
+		MaxIdleConns:       32,
+		MaxConnsPerHost:    32,
+		DisableCompression: true,
+	})
+}
+
+// transportFor returns the shared upstream Transport for one host,
+// creating it on first use. Pooling is per host on purpose: each
+// Transport carries its own cloned TLS config and its own connection
+// pool, so connections/TLS sessions are reused across client
+// connections to the same host (the previous per-connection Transport
+// threw the pool away every time) while no TLS state is ever shared
+// across different hosts. The pool map itself is capped; evicting a
+// host only closes its idle connections, in-flight requests keep
+// working on the evicted Transport.
+func (s *Server) transportFor(host string) *http.Transport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.transports == nil {
+		s.transports = map[string]*http.Transport{}
 	}
+	if tr, ok := s.transports[host]; ok {
+		return tr
+	}
+	if len(s.transports) >= maxPooledHosts {
+		for h, tr := range s.transports { // evict one arbitrary host
+			tr.CloseIdleConnections()
+			delete(s.transports, h)
+			break
+		}
+	}
+	tr := s.newUpstreamTransport()
+	s.transports[host] = tr
+	return tr
+}
+
+// tryInspectSlot bounds concurrent inspection buffering (see
+// maxInspectBytes). Callers that fail to get a slot stream instead.
+func (s *Server) tryInspectSlot() (func(), bool) {
+	s.mu.Lock()
+	if s.inspectSem == nil {
+		s.inspectSem = make(chan struct{}, maxInspectConcurrent)
+	}
+	sem := s.inspectSem
+	s.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		return nil, false
+	}
+}
+
+// idleWatchdog cancels a request context when no progress is reported
+// for streamIdleTimeout. touch() is called on every chunk read/written.
+type idleWatchdog struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func newIdleWatchdog(ctx context.Context) (context.Context, *idleWatchdog, context.CancelFunc) {
+	return newIdleWatchdogTimeout(ctx, streamIdleTimeout)
+}
+
+func newIdleWatchdogTimeout(ctx context.Context, timeout time.Duration) (context.Context, *idleWatchdog, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &idleWatchdog{timer: time.AfterFunc(timeout, cancel), timeout: timeout}
+	return ctx, w, func() {
+		w.timer.Stop()
+		cancel()
+	}
+}
+
+func (w *idleWatchdog) touch() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.timer.Reset(w.timeout)
+	w.mu.Unlock()
+}
+
+// progressConn reports write progress to the watchdog and bounds each
+// individual write, so a client that stops reading cannot pin the
+// connection (and its concurrency slot) forever.
+type progressConn struct {
+	net.Conn
+	watchdog *idleWatchdog
+}
+
+func (c *progressConn) Write(p []byte) (int, error) {
+	c.Conn.SetWriteDeadline(time.Now().Add(streamIdleTimeout))
+	n, err := c.Conn.Write(p)
+	c.Conn.SetWriteDeadline(time.Time{})
+	if n > 0 {
+		c.watchdog.touch()
+	}
+	return n, err
+}
+
+// progressReader reports upload progress to the idle watchdog, so a
+// long request-body upload with no response yet is not mistaken for a
+// stalled transfer.
+type progressReader struct {
+	io.ReadCloser
+	watchdog *idleWatchdog
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.watchdog.touch()
+	}
+	return n, err
+}
+
+func wrapBody(body io.ReadCloser, watchdog *idleWatchdog) io.ReadCloser {
+	if body == nil {
+		return nil
+	}
+	return &progressReader{ReadCloser: body, watchdog: watchdog}
 }
 
 // bufferedConn replays bytes already buffered by the CONNECT reader
@@ -183,12 +352,13 @@ func writeStatus(client net.Conn, code int, text string) {
 	fmt.Fprintf(client, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", code, text)
 }
 
-func (s *Server) handle(client net.Conn) {
+func (s *Server) handle(client net.Conn, sem chan struct{}) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, client)
 		s.mu.Unlock()
 		client.Close()
+		<-sem
 	}()
 	client.SetReadDeadline(time.Now().Add(headerTimeout))
 	br := bufio.NewReader(client)
@@ -289,8 +459,8 @@ func stripHopHeaders(h http.Header) {
 // directions. Only small JSON-ish API responses are buffered for inspect.
 func (s *Server) serveMITM(conn net.Conn, hostname string) {
 	br := bufio.NewReader(conn)
-	transport := s.upstreamTransport()
-	defer transport.CloseIdleConnections()
+	transport := s.transportFor(hostname)
+	pconn := &progressConn{Conn: conn}
 	for {
 		conn.SetReadDeadline(time.Now().Add(headerTimeout))
 		req, err := http.ReadRequest(br)
@@ -303,40 +473,54 @@ func (s *Server) serveMITM(conn net.Conn, hostname string) {
 			writeStatus(conn, http.StatusForbidden, "Forbidden")
 			return
 		}
-		up := &http.Request{
+		upURL := *req.URL // clone: never mutate the client's request
+		upURL.Scheme = "https"
+		upURL.Host = hostname
+		ctx, watchdog, stopWatchdog := newIdleWatchdog(context.Background())
+		pconn.watchdog = watchdog
+		up := (&http.Request{
 			Method:        req.Method,
-			URL:           req.URL,
+			URL:           &upURL,
 			Header:        req.Header.Clone(),
-			Body:          req.Body, // streamed, not buffered
+			Body:          wrapBody(req.Body, watchdog), // streamed, not buffered
 			ContentLength: req.ContentLength,
 			Host:          hostname,
-		}
+		}).WithContext(ctx)
 		stripHopHeaders(up.Header)
-		up.URL.Scheme = "https"
-		up.URL.Host = hostname
 		resp, err := transport.RoundTrip(up)
 		if err != nil {
+			stopWatchdog()
 			s.logf("upstream %s: %v", hostname, err)
 			writeStatus(conn, http.StatusBadGateway, "Bad Gateway")
 			return
 		}
-		if err := s.writeMITMResponse(conn, hostname, req, resp); err != nil {
-			resp.Body.Close()
+		err = s.writeMITMResponse(pconn, hostname, req, resp, watchdog)
+		stopWatchdog()
+		resp.Body.Close()
+		if err != nil {
 			return
 		}
-		resp.Body.Close()
 		if req.Close || resp.Close {
 			return
 		}
 	}
 }
 
-func (s *Server) writeMITMResponse(conn net.Conn, hostname string, req *http.Request, resp *http.Response) error {
+func (s *Server) writeMITMResponse(conn net.Conn, hostname string, req *http.Request, resp *http.Response, watchdog *idleWatchdog) error {
 	inspectable := resp.StatusCode == http.StatusOK &&
 		(strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") ||
 			s.Rules.LooksLikeAPI(req.URL.Path)) &&
 		!strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "video") &&
 		resp.ContentLength <= maxInspectBytes // -1 (chunked) allowed, capped while reading
+	if inspectable {
+		// Bound total inspection memory: without a slot, stream
+		// uninspected rather than buffering another 8MiB.
+		if release, ok := s.tryInspectSlot(); ok {
+			defer release()
+		} else {
+			inspectable = false
+		}
+	}
 
 	out := &http.Response{
 		Status:        resp.Status,
@@ -357,8 +541,9 @@ func (s *Server) writeMITMResponse(conn net.Conn, hostname string, req *http.Req
 		return out.Write(conn)
 	}
 	// Buffer at most the inspect cap; if the body is larger, stream the
-	// buffered prefix plus the remainder without holding it all.
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxInspectBytes+1))
+	// buffered prefix plus the remainder without holding it all. Read
+	// in chunks so progress keeps the idle watchdog from firing.
+	buf, err := readCapped(resp.Body, maxInspectBytes+1, watchdog)
 	if err != nil {
 		return err
 	}
@@ -370,6 +555,30 @@ func (s *Server) writeMITMResponse(conn net.Conn, hostname string, req *http.Req
 	out.Body = io.NopCloser(bytes.NewReader(buf))
 	out.ContentLength = int64(len(buf))
 	return out.Write(conn)
+}
+
+// readCapped reads up to limit bytes, reporting progress per chunk.
+func readCapped(r io.Reader, limit int64, watchdog *idleWatchdog) ([]byte, error) {
+	var buf bytes.Buffer
+	chunk := make([]byte, 64<<10)
+	for int64(buf.Len()) < limit {
+		want := chunk
+		if rem := limit - int64(buf.Len()); rem < int64(len(want)) {
+			want = want[:rem]
+		}
+		n, err := r.Read(want)
+		if n > 0 {
+			buf.Write(want[:n])
+			watchdog.touch()
+		}
+		if err == io.EOF {
+			return buf.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
 }
 
 // frameResponse ensures a body of unknown length is chunked; without it
@@ -425,6 +634,39 @@ func (s *Server) inspect(host, path, contentType, encoding string, body []byte) 
 	}
 }
 
+// activityConn records byte movement in either tunnel direction, so
+// the idle watchdog judges the tunnel as a whole: a long upload with
+// no download bytes (or vice versa) is activity, not a stall.
+type activityConn struct {
+	net.Conn
+	last *atomic.Int64 // unix nano of last byte moved
+}
+
+func (c *activityConn) touch() { c.last.Store(time.Now().UnixNano()) }
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 // tunnel blind-forwards to a validated public target with half-close
 // propagation: EOF in one direction CloseWrites the peer and the other
 // direction is given a grace period to finish instead of being truncated.
@@ -441,19 +683,40 @@ func (s *Server) tunnel(client net.Conn, br *bufio.Reader, target string) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	up := &activityConn{Conn: upstream, last: &last}
+	down := &activityConn{Conn: client, last: &last}
+	// Idle watchdog: no bytes in either direction for
+	// streamIdleTimeout tears the tunnel down instead of pinning its
+	// concurrency slot forever.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case now := <-ticker.C:
+				if now.Sub(time.Unix(0, last.Load())) > streamIdleTimeout {
+					upstream.Close()
+					client.Close()
+					return
+				}
+			}
+		}
+	}()
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(upstream, br) // includes pipelined bytes
-		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		}
+		io.Copy(up, br) // includes pipelined bytes
+		up.CloseWrite()
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(client, upstream)
-		if cw, ok := client.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		}
+		io.Copy(down, up)
+		down.CloseWrite()
 		done <- struct{}{}
 	}()
 	<-done
@@ -479,18 +742,18 @@ func (s *Server) forwardHTTP(client net.Conn, br *bufio.Reader, req *http.Reques
 		writeStatus(client, http.StatusForbidden, "Forbidden")
 		return
 	}
-	up := &http.Request{
+	ctx, watchdog, stopWatchdog := newIdleWatchdog(context.Background())
+	defer stopWatchdog()
+	up := (&http.Request{
 		Method:        req.Method,
 		URL:           req.URL,
 		Header:        req.Header.Clone(),
-		Body:          req.Body,
+		Body:          wrapBody(req.Body, watchdog),
 		ContentLength: req.ContentLength,
 		Host:          req.URL.Host,
-	}
+	}).WithContext(ctx)
 	stripHopHeaders(up.Header)
-	transport := s.upstreamTransport()
-	defer transport.CloseIdleConnections()
-	resp, err := transport.RoundTrip(up)
+	resp, err := s.transportFor(host).RoundTrip(up)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "Bad Gateway")
 		return
@@ -505,7 +768,7 @@ func (s *Server) forwardHTTP(client net.Conn, br *bufio.Reader, req *http.Reques
 	stripHopHeaders(out.Header)
 	out.Header.Del("Content-Length")
 	frameResponse(out, req)
-	out.Write(client)
+	out.Write(&progressConn{Conn: client, watchdog: watchdog})
 }
 
 func (s *Server) logf(format string, args ...any) {

@@ -1,12 +1,24 @@
 name: ci
 on: [push, pull_request, workflow_dispatch]
 
+# Least privilege (second review 6.1): CI only reads the repo.
+# contents: write exists solely on the release job of release.yml.
+# .github/scripts/check_workflows.py enforces this in the static job.
+permissions:
+  contents: read
+
 # Coverage: core on all three OSes (vet/test/build), Windows Qt+NSIS
 # packaging skeleton, macOS Qt compile. Mac FFmpeg is pending-pin in
 # packaging/components.lock.json, so the Mac job builds core+Qt only and
 # must not produce a releasable bundle until hashes are pinned.
-# NOTE: this repo has no .git remote yet (audit 2027-01-01); these
-# workflows have never run on GitHub. First push must watch them green.
+# First GitHub run (2027-01-01, run 53132931370, commit 5d4b6b6):
+# ubuntu/macos core and packaging-tools passed; windows core failed in
+# vet+test on 4 Unix-assumption tests (0600 mode bits x3, extensionless
+# shell-script ffmpeg fixture). Fixed locally, pending push + rerun to
+# confirm windows green. windows-package/macos-qt only run on
+# workflow_dispatch or tags and have not run yet.
+# Actions are pinned to full commit SHAs (L-05, verified via GitHub API
+# 2027-01-01; trailing comment keeps the human-readable major version).
 
 jobs:
   core:
@@ -16,8 +28,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.23'
       - name: gofmt check
@@ -27,11 +39,16 @@ jobs:
         run: |
           out="$(gofmt -l .)"
           if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
-      - name: vet + test
+      - name: vet + test (race on Linux)
         working-directory: core
+        shell: bash
         run: |
           go vet ./...
-          go test ./...
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            go test -race ./...
+          else
+            go test ./...
+          fi
       - name: build core (native)
         working-directory: core
         shell: bash
@@ -50,7 +67,7 @@ jobs:
           GOOS=darwin GOARCH=amd64 go build -o ../dist/wcd-darwin-amd64 ./cmd/wcd
           GOOS=linux GOARCH=amd64 go build -o ../dist/wcd-linux-amd64 ./cmd/wcd
           cd ../dist && sha256sum wcd-* > SHA256SUMS-core.txt && cat SHA256SUMS-core.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wcd-core-${{ matrix.os }}
           path: dist/
@@ -58,8 +75,8 @@ jobs:
   packaging-tools:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: lockfile + tool self-tests
@@ -76,6 +93,53 @@ jobs:
             ff=[c for c in m['components'] if c['id']=='ffmpeg'][0]; \
             assert all(a['sha256'] for a in ff['assets']); print('manifest OK', ids)"
 
+  static:
+    # Static gates (second review section 5), blocking. Only gates that
+    # can really pass today are enabled; the rest are documented
+    # deferrals, not silently absent:
+    #  - gofmt + go vet run in the core job above.
+    #  - govulncheck (pinned v1.11.0) runs on the current stable Go
+    #    toolchain: core is stdlib-only, and scanning with the pinned
+    #    1.23 build toolchain would flag stdlib CVEs fixed upstream
+    #    long ago (a permanently red gate teaches people to ignore
+    #    it). The stable-toolchain scan still catches reachable
+    #    dependency/stdlib vulns; bumping the build toolchain itself
+    #    is a P3 decision for the owner (see ARCHITECTURE.md).
+    #  - ruff (pinned) with the serious pyflakes/syntax subset
+    #    E9,F63,F7,F82 on tools/. Full ruff + `ruff format --check`
+    #    are deferred: tools/ currently has pre-existing F401/style
+    #    findings and is not ruff-formatted, so enabling them now
+    #    would be red by construction. Widen after a tools/ cleanup.
+    #  - golangci-lint (errcheck/gosec/staticcheck) deferred: no
+    #    config/baseline yet, first run would flood; add with a
+    #    reviewed .golangci.yml in P3.
+    #  - clang-format/cppcheck deferred: app/ is one 1.6k-line Qt
+    #    file with no .clang-format baseline; formatting it now is a
+    #    huge unrelated diff. Enable after the P2 frontend split,
+    #    with the baseline committed in the same change.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: workflow supply-chain invariants
+        run: |
+          python3 -m pip install --quiet 'pyyaml==6.0.1'
+          python3 .github/scripts/check_workflows.py
+      - name: govulncheck (pinned)
+        working-directory: core
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: ruff (pinned, serious subset)
+        run: |
+          python3 -m pip install --quiet 'ruff==0.17.8'
+          ruff check --select E9,F63,F7,F82 tools/
+
   windows-package:
     # Real Qt + windeployqt + pinned FFmpeg + NSIS + portable zip.
     # Runs on dispatch and on tags; on PRs it is skipped to save the
@@ -83,21 +147,21 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.23'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Install Qt 6
-        uses: jurplel/install-qt-action@v4
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.*'
           arch: win64_msvc2022_64
           cache: true
       - name: Cache pinned components
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/components
           key: components-${{ hashFiles('packaging/components.lock.json') }}
@@ -107,9 +171,12 @@ jobs:
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $env:GITHUB_REF -replace 'refs/tags/v','' } else { '0.0.0-ci' }
+            $env:GITHUB_REF -replace '^refs/tags/v','' } else { '0.0.0-ci' }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$') {
+            throw "invalid version: $version"
+          }
           .\packaging\windows\build-windows.ps1 -Version $version -QtDir $env:QT_ROOT_DIR -WithAria2
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wcd-windows-package
           path: |
@@ -123,12 +190,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.23'
       - name: Install Qt 6
-        uses: jurplel/install-qt-action@v4
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.*'
           cache: true
@@ -136,3 +203,252 @@ jobs:
         run: |
           export QTDIR="$QT_ROOT_DIR"
           ./packaging/macos/build-macos.sh 0.0.0-ci arm64 --skip-ffmpeg-dev
+      # Dev bundle only, solely so macos-install-smoke can exercise
+      # install/cleanup/uninstall mechanics. Never a release asset:
+      # Mac FFmpeg is pending-pin and this bundle has no ffmpeg.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wcd-macos-dev-bundle
+          path: dist/WCD-*-macos-*.zip
+
+  windows-install-smoke:
+    # Install/uninstall smoke skeleton (second review 6.2): silent
+    # install -> assert payload -> plant the exact state a capture
+    # session leaves (system proxy pointing at loopback + our backup
+    # file + local CA in the user Root store) -> silent uninstall ->
+    # assert proxy restored to the pre-install snapshot, CA
+    # fingerprint gone from the trust store, install dir removed.
+    # Runs only on dispatch/tags (needs the windows-package job).
+    # NOT yet run on a real runner or real machine: first dispatch
+    # run is the verification; NSIS silent-mode MessageBox behaviour
+    # and certutil prompt behaviour are the known unknowns.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    needs: windows-package
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wcd-windows-package
+          path: pkg
+      - name: Snapshot proxy, silent install, assert payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          $snap = @{}
+          foreach ($n in 'ProxyEnable','ProxyServer','ProxyOverride') {
+            $v = (Get-ItemProperty $key -Name $n -ErrorAction SilentlyContinue).$n
+            $snap[$n] = $v
+          }
+          $snap | ConvertTo-Json | Out-File proxy-snapshot.json -Encoding utf8
+          $setup = Get-ChildItem pkg -Filter 'WCD-Setup-*.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'installer artifact missing' }
+          $p = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "silent install exit $($p.ExitCode)" }
+          $inst = Join-Path $env:LOCALAPPDATA 'Programs\WCD'
+          foreach ($rel in 'WeChatChannelsDownloader.exe','wcd.exe',
+              'ffmpeg\ffmpeg.exe','ffmpeg\LICENSE','LICENSE','NOTICE',
+              'THIRD_PARTY_NOTICES.md','rules\channels-rules.json',
+              'Uninstall.exe') {
+            if (-not (Test-Path (Join-Path $inst $rel))) {
+              throw "installed payload missing: $rel"
+            }
+          }
+          & (Join-Path $inst 'wcd.exe') version
+          if ($LASTEXITCODE -ne 0) { throw 'wcd version failed' }
+          "INSTDIR=$inst" >> $env:GITHUB_ENV
+      - name: Plant capture state (proxy + backup + CA trust)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wcd = Join-Path $env:INSTDIR 'wcd.exe'
+          & $wcd ca ensure
+          if ($LASTEXITCODE -ne 0) { throw 'ca ensure failed' }
+          $caCrt = Join-Path $HOME '.wcd\ca\ca.crt'
+          if (-not (Test-Path $caCrt)) { throw "ca.crt missing at $caCrt" }
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile($caCrt)
+          "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          certutil -user -addstore Root $caCrt | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'certutil addstore failed' }
+          $inStore = Get-ChildItem Cert:\CurrentUser\Root |
+            Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
+          if (-not $inStore) { throw 'CA not in user Root store after addstore' }
+          # Backup = the pre-install snapshot in core's v2 format, then
+          # point the system proxy at a loopback address like capture does.
+          $snap = Get-Content proxy-snapshot.json -Raw | ConvertFrom-Json
+          $backup = [ordered]@{
+            version = 2
+            enabled = [bool]($snap.ProxyEnable -eq 1)
+            has_enable = ($null -ne $snap.ProxyEnable)
+            has_server = ($null -ne $snap.ProxyServer)
+            has_override = ($null -ne $snap.ProxyOverride)
+          }
+          if ($backup.has_server) { $backup.server = [string]$snap.ProxyServer }
+          if ($backup.has_override) { $backup.override = [string]$snap.ProxyOverride }
+          $dataDir = Join-Path $HOME '.wcd'
+          $backup | ConvertTo-Json | Out-File (Join-Path $dataDir 'sysproxy-backup.json') -Encoding utf8
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          Set-ItemProperty $key -Name ProxyEnable -Value 1
+          Set-ItemProperty $key -Name ProxyServer -Value '127.0.0.1:18080'
+          Set-ItemProperty $key -Name ProxyOverride -Value '<local>'
+      - name: Silent uninstall, assert proxy restored + CA fingerprint cleared
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $un = Join-Path $env:INSTDIR 'Uninstall.exe'
+          # NSIS uninstaller copies itself to %TEMP% and returns early
+          # unless _?= pins it; wait on the real process either way.
+          $p = Start-Process $un -ArgumentList '/S', "_?=$env:INSTDIR" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "silent uninstall exit $($p.ExitCode)" }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          $snap = Get-Content proxy-snapshot.json -Raw | ConvertFrom-Json
+          foreach ($n in 'ProxyEnable','ProxyServer','ProxyOverride') {
+            $now = (Get-ItemProperty $key -Name $n -ErrorAction SilentlyContinue).$n
+            if ([string]$now -ne [string]$snap.$n) {
+              throw "proxy not restored: $n was '$($snap.$n)', now '$now'"
+            }
+          }
+          $left = Get-ChildItem Cert:\CurrentUser\Root |
+            Where-Object { $_.Thumbprint -eq $env:CA_THUMBPRINT }
+          if ($left) { throw "CA fingerprint $env:CA_THUMBPRINT still trusted after uninstall" }
+          if (Test-Path (Join-Path $env:INSTDIR 'wcd.exe')) {
+            throw 'install dir still contains wcd.exe after uninstall'
+          }
+          Write-Host 'windows install/uninstall smoke OK'
+
+  macos-install-smoke:
+    # macOS counterpart skeleton. Uses the DEV bundle (no ffmpeg,
+    # Mac FFmpeg pending-pin): this verifies install -> cleanup ->
+    # remove mechanics and proxy/trust restoration only, never
+    # releasability. NOT yet run on a real runner/machine; keychain
+    # trust-add prompting and networksetup service naming on the
+    # runner image are the known unknowns. First dispatch run is
+    # the verification.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    needs: macos-qt
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wcd-macos-dev-bundle
+          path: pkg
+      - name: Install dev bundle, assert payload, snapshot proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Applications" unpacked
+          ditto -x -k pkg/WCD-*-macos-*.zip unpacked
+          APP="$(find unpacked -maxdepth 2 -name '*.app' | head -1)"
+          [ -n "$APP" ] || { echo 'no .app in dev bundle'; exit 1; }
+          cp -R "$APP" "$HOME/Applications/"
+          APP="$HOME/Applications/$(basename "$APP")"
+          BIN="$APP/Contents/MacOS"
+          for rel in WeChatChannelsDownloader wcd LICENSE NOTICE \
+              THIRD_PARTY_NOTICES.md rules/channels-rules.json; do
+            [ -e "$BIN/$rel" ] || { echo "payload missing: $rel"; exit 1; }
+          done
+          "$BIN/wcd" version
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          # Active service = the one carrying the default route device.
+          DEV="$(route -n get default | awk '/interface:/{print $2}')"
+          SVC="$(networksetup -listnetworkserviceorder | \
+            grep -B1 "Device: $DEV" | head -1 | sed 's/^([0-9]*) //')"
+          [ -n "$SVC" ] || { echo "no network service for $DEV"; exit 1; }
+          echo "SVC=$SVC" >> "$GITHUB_ENV"
+          networksetup -getwebproxy "$SVC" > proxy-web-before.txt
+          networksetup -getsecurewebproxy "$SVC" > proxy-secure-before.txt
+          cat proxy-web-before.txt proxy-secure-before.txt
+      - name: Plant capture state (proxy + backup + CA trust)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$APP/Contents/MacOS"
+          "$BIN/wcd" ca ensure
+          CA_CRT="$HOME/.wcd/ca/ca.crt"
+          [ -f "$CA_CRT" ] || { echo "ca.crt missing at $CA_CRT"; exit 1; }
+          FP="$(openssl x509 -in "$CA_CRT" -noout -fingerprint -sha1 | \
+            cut -d= -f2 | tr -d ':')"
+          echo "CA_FINGERPRINT=$FP" >> "$GITHUB_ENV"
+          security add-trusted-cert -r trustRoot \
+            -k "$HOME/Library/Keychains/login.keychain-db" "$CA_CRT"
+          security find-certificate -a -Z \
+            "$HOME/Library/Keychains/login.keychain-db" | grep -qi "$FP" \
+            || { echo 'CA fingerprint not in login keychain after add'; exit 1; }
+          # Backup in core's mac detailed format, mirroring the
+          # snapshot taken above (runner default: proxies disabled).
+          python3 - "$SVC" <<'PYEOF'
+          import json, os, sys
+          def parse(path):
+              enabled, server, port = False, "", ""
+              for line in open(path):
+                  k, _, v = line.partition(":")
+                  v = v.strip()
+                  if k.strip() == "Enabled":
+                      enabled = v.lower() == "yes"
+                  elif k.strip() == "Server":
+                      server = v
+                  elif k.strip() == "Port":
+                      port = v
+              return enabled, (f"{server}:{port}" if server else "")
+          we, ws = parse("proxy-web-before.txt")
+          se, ss = parse("proxy-secure-before.txt")
+          backup = {
+              "version": 2, "enabled": se, "server": ss,
+              "service": sys.argv[1], "mac_detailed": True,
+              "web_enabled": we, "web_server": ws,
+              "secure_enabled": se, "secure_server": ss,
+          }
+          path = os.path.expanduser("~/.wcd/sysproxy-backup.json")
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(backup, f)
+          print("backup written", backup)
+          PYEOF
+          networksetup -setwebproxy "$SVC" 127.0.0.1 18080
+          networksetup -setsecurewebproxy "$SVC" 127.0.0.1 18080
+          networksetup -setwebproxystate "$SVC" on
+          networksetup -setsecurewebproxystate "$SVC" on
+      - name: Cleanup + remove, assert proxy restored + CA fingerprint cleared
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$APP/Contents/MacOS"
+          # The documented uninstall path: in-app/core cleanup first
+          # (restores proxy + revokes trust by fingerprint), then
+          # drag the .app to Trash (rm here).
+          "$BIN/wcd" cleanup --uninstall
+          networksetup -getwebproxy "$SVC" > proxy-web-after.txt
+          networksetup -getsecurewebproxy "$SVC" > proxy-secure-after.txt
+          # Enabled state and server must match the snapshot; an
+          # originally-empty server cannot be cleared via
+          # networksetup (only disabled), so compare Enabled always
+          # and Server only when the snapshot had one.
+          python3 - <<'PYEOF'
+          def parse(path):
+              d = {}
+              for line in open(path):
+                  k, _, v = line.partition(":")
+                  d[k.strip()] = v.strip()
+              return d
+          for kind in ("web", "secure"):
+              before = parse(f"proxy-{kind}-before.txt")
+              after = parse(f"proxy-{kind}-after.txt")
+              assert after.get("Enabled") == before.get("Enabled"), \
+                  (kind, before, after)
+              if before.get("Server"):
+                  assert after.get("Server") == before["Server"], \
+                      (kind, before, after)
+                  assert after.get("Port") == before.get("Port"), \
+                      (kind, before, after)
+          print("proxy restored to snapshot")
+          PYEOF
+          if security find-certificate -a -Z \
+              "$HOME/Library/Keychains/login.keychain-db" | \
+              grep -qi "$CA_FINGERPRINT"; then
+            echo "CA fingerprint $CA_FINGERPRINT still in keychain"
+            exit 1
+          fi
+          rm -rf "$APP"
+          [ ! -e "$APP" ] || { echo '.app still present'; exit 1; }
+          echo 'macos install/cleanup/remove smoke OK (dev bundle)'

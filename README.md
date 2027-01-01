@@ -3,6 +3,21 @@
 个人备份工具：只下载自己账号在微信里能正常观看的视频号视频/音频/封面。
 不绕过付费、私密与权限限制，不做批量搬运与商业采集。
 
+> **⚠️ 合规与风险（使用前必读）**
+> - 只下载您自己账号能正常观看、且您有权保存的内容；下载内容受创作者
+>   版权保护，未经授权不得传播、商用或批量搬运。
+> - 本工具的捕获方式（本地证书 + 系统代理）可能与微信/腾讯平台条款
+>   冲突，存在账号受限风险，**风险由使用者自负**；请自行确认使用方式
+>   符合所在地法律与平台条款。
+> - 本软件为专有软件、保留所有权利（见 LICENSE），仓库公开不等于
+>   开源授权；随包 FFmpeg（GPL-3.0-or-later）/aria2c（GPL-2.0-or-later）
+>   等第三方组件的许可证与源码获取见 NOTICE 与
+>   THIRD_PARTY_NOTICES.md（GPL 方案 A/B 与未尽事项在后者）。
+> - 本地根证书与系统代理会影响浏览器信任链与全机联网；不建议在
+>   企业受管设备或高安全敏感环境启用。工具不收集、不上传流量
+>   与凭证；卸载/恢复方法见下「合规与风险」。
+> - 安全问题报告见 SECURITY.md。界面首次启动会弹出同样的使用须知。
+
 ## 当前版本
 0.1.0（未发版，真机未验）：Go 核心 + Qt6 界面已贯通（界面 QProcess 拉起
 随包核心、token 经 stdin、状态灯字段对齐、捕获时装信任+设系统代理、
@@ -15,6 +30,15 @@
 真打包安装卸载、Qt Win/Mac 构建运行；规则/清单发布公钥未钉（fail-closed，
 外置规则暂拒绝、用内置规则）、Mac FFmpeg 哈希 pending-pin（Mac 包
 fail-closed 禁止发布）。详见 DECISIONS.md 发版前待办。
+
+第二份架构建议（P0→P3 路线图）整合中：P0 阻断修复已随第一份
+22 项审计落地；P1 合规文档已补、事务化状态机/崩溃自恢复未做；
+P2 Qt 拆分/Go 接口化/通信契约未做；P3 本轮补 CI 供应链门禁
+（workflow 顶层只读权限、release 独立 job 才写、Dependabot、
+govulncheck/ruff 静态门禁、Linux -race、Win/Mac 安装卸载冒烟
+job 骨架），但冒烟 job 尚未真跑，Authenticode/公证（无证书）、
+可复现构建、Mac 哈希钉住仍未做。逐项状态与退出门禁见
+ARCHITECTURE.md，不把路线图当已完成。
 
 ## 原理
 微信播放视频时，详情接口返回媒体地址与 decodeKey；媒体文件前 128KB
@@ -54,7 +78,21 @@ packaging/NSIS/verify_staging/CMake 全按上表。便携版另有 `portable.txt
 - rules/ 捕获规则（Ed25519 签名热更新；发布公钥未钉前 fail-closed 用内置规则）
 - packaging/ NSIS/便携/Mac 打包与组件钉住清单（packaging/README.md、COMPONENTS.md）
 - tools/ 组件抓取（哈希钉住）、staging 校验、便携包、组件清单生成
+- .github/ CI/Release 工作流（Actions 钉 SHA、最小权限）、Dependabot、静态门禁与安装卸载冒烟
 - files/ 开发方案原文
 
-## 合规
-尊重创作者版权；账号风险不为零；证书私钥与日志只在本机；诊断包脱敏。
+## 合规与风险
+见文首提示。补充：证书私钥与日志只在本机；诊断包脱敏；停止捕获/
+退出/卸载会自动还原系统代理与证书信任（还原失败会明确报错，不假装
+成功）。许可证：本软件专有、保留所有权利（LICENSE，开源许可证待
+版权所有者决定）；第三方组件见 NOTICE、THIRD_PARTY_NOTICES.md
+与 packaging/COMPONENTS.md。
+手动恢复（自动还原失败时）：先运行 `wcd cleanup --uninstall`
+（还原代理+按指纹撤信任+还原兼容模式，幂等）；仍失败则
+`wcd ca uninstall` 按磁盘 ca.crt 指纹撤信任，并在系统设置里
+确认代理已关闭/恢复原值（Windows：设置→网络和 Internet→
+代理；macOS：系统设置→网络→代理），证书管理器（当前用户→
+受信任的根证书颁发机构 / 钥匙串访问）中核对并删除
+WCD Local CA（如仍存在）。卸载：Windows 用卸载程序（先自动
+还原再删文件）；macOS 先在应用内清理或跑 cleanup，再拖 .app
+进废纸篓，可选删 `~/.wcd`。

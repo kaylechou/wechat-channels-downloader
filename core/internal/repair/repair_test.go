@@ -3,6 +3,7 @@ package repair
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -86,8 +87,14 @@ func TestPatchBackupNeverOverwrittenAndPrecisionKept(t *testing.T) {
 	if strings.Contains(string(patched), `\u003c`) {
 		t.Fatalf("HTML escaping mangled strings: %s", patched)
 	}
-	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
-		t.Fatalf("config mode not preserved: %v", fi.Mode())
+	// Mode preservation is exact off Windows; Windows has no Unix mode
+	// bits (0640 input already reports 0666 there, ACL-governed).
+	wantMode := os.FileMode(0o640)
+	if runtime.GOOS == "windows" {
+		wantMode = 0o666
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != wantMode {
+		t.Fatalf("config mode not preserved: %v want %v", fi.Mode(), wantMode)
 	}
 	// Restore from the first backup returns the exact original.
 	if err := Restore(rec1); err != nil {

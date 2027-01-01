@@ -2,7 +2,18 @@ name: release
 # Tag v<x.y.z> -> draft GitHub Release with Windows installer + portable,
 # component manifest and SHA256SUMS. Draft on purpose: a human checks the
 # artifacts (and mirrors to Enzonic/pluwen, TG push once) before publishing.
-# Mac assets join once Mac FFmpeg hashes are pinned in components.lock.json.
+# Mac assets join once Mac FFmpeg hashes are pinned in components.lock.json
+# (pending-pin = fail-closed, no Mac asset is produced here).
+#
+# Least privilege (second review 6.1): top level is contents: read; the
+# build job runs read-only and hands artifacts to the separate release
+# job, which is the only job granted contents: write.
+#
+# Signing gates (documented, not faked): there is currently NO
+# Authenticode certificate, NO Apple Developer ID / notarization, and
+# NO pinned Ed25519 release key. This workflow therefore produces an
+# unsigned draft only. Publishing is blocked on the human checklist in
+# the draft body; do not add signing steps with placeholder secrets.
 on:
   push:
     tags: ['v*']
@@ -11,35 +22,48 @@ on:
       version:
         description: 'Version without v prefix, e.g. 0.2.0'
         required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version: '1.23' }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: '3.12' }
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.*'
           arch: win64_msvc2022_64
           cache: true
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/components
           key: components-${{ hashFiles('packaging/components.lock.json') }}
       - run: choco install nsis -y --no-progress
+      # H-05: never interpolate inputs.* into the script text (script
+      # injection via a crafted version string). Pass through env and
+      # validate strictly before any use; tag-derived versions too.
       - name: Resolve version
+        id: version
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $v = if ('${{ inputs.version }}') { '${{ inputs.version }}' }
-               else { $env:GITHUB_REF -replace 'refs/tags/v','' }
+          $v = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() }
+               else { $env:GITHUB_REF -replace '^refs/tags/v','' }
+          if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$') {
+            throw "invalid version: $v"
+          }
           "VERSION=$v" >> $env:GITHUB_ENV
+          "version=$v" >> $env:GITHUB_OUTPUT
       - name: Build
         shell: pwsh
         run: .\packaging\windows\build-windows.ps1 -Version $env:VERSION -QtDir $env:QT_ROOT_DIR -WithAria2
@@ -53,17 +77,54 @@ jobs:
             ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
             Out-File dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wcd-release-assets
+          path: |
+            dist/WCD-Setup-*.exe
+            dist/WCD-portable-*.zip
+            dist/components-manifest.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    # The ONLY job with contents: write. It runs no build code and no
+    # repository scripts: download the build job's artifacts, verify
+    # checksums, create the draft release.
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wcd-release-assets
+          path: dist
+      - name: Verify checksums before drafting
+        run: |
+          ls -la dist
+          cd dist && sha256sum -c SHA256SUMS.txt
       - name: Draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: true
-          tag_name: v${{ env.VERSION }}
-          name: 微信视频号下载器 v${{ env.VERSION }}
+          tag_name: v${{ needs.windows.outputs.version }}
+          name: 微信视频号下载器 v${{ needs.windows.outputs.version }}
           files: |
             dist/WCD-Setup-*.exe
             dist/WCD-portable-*.zip
             dist/components-manifest.json
             dist/SHA256SUMS.txt
           body: |
-            草稿：发布前人工核对安装包/便携版、同步 Enzonic（只留最新）与
-            pluwen、TG 只 push 一份。未签名，Windows 可能弹 SmartScreen。
+            草稿，未发布。发布前人工门禁（逐项确认后才可发布）：
+            1. 安装包/便携版在 Windows 真机安装、卸载冒烟通过
+               （代理还原、CA 指纹清除），SHA256SUMS 核对一致。
+            2. 未做 Authenticode 签名（无证书），Windows 可能弹
+               SmartScreen；Mac 包未出（FFmpeg pending-pin
+               fail-closed，未公证），不得用开发包冒充。
+            3. 组件清单/规则发布公钥未钉前清单未签名，应用
+               fail-closed 拒绝未签名清单；钉公钥+签名后才启用
+               工具内更新，不得用测试密钥冒充。
+            4. GPL 随包履约确认（THIRD_PARTY_NOTICES.md 方案 A
+               未尽事项：对应源码镜像或书面要约）。
+            5. 同步 Enzonic（只留最新）与 pluwen，TG 只 push 一份。

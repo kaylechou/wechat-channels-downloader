@@ -36,7 +36,13 @@ import (
 	"wcd/internal/decrypt"
 	"wcd/internal/ffmpeg"
 	"wcd/internal/rules"
+	"wcd/internal/safehttp"
 )
+
+// maxDownloadBytes is a hard sanity cap for transfers whose total is
+// unknown (chunked, no captured FileSize): a runaway stream must not
+// fill the disk. 32 GiB is far beyond any Channels video.
+const maxDownloadBytes = 32 << 30
 
 type Mode string
 
@@ -68,38 +74,79 @@ type Manager struct {
 	AllowedHosts []string
 	// IdleTimeout cancels a transfer with no bytes for this long (0 = 60s).
 	IdleTimeout time.Duration
+	// MaxConcurrent caps simultaneously running tasks (0 = 4). Extra
+	// tasks stay queued instead of each opening a transfer at once.
+	MaxConcurrent int
+	// MaxQueued caps queued+running tasks (0 = 64). Beyond it Enqueue
+	// returns an immediately-failed task instead of spawning an
+	// unbounded number of queued goroutines.
+	MaxQueued int
 
 	allowInsecureHTTP bool // tests only
 
-	mu      sync.Mutex
-	tasks   []*Task
-	seq     int
-	claimed map[string]bool
-	keyMu   sync.Mutex
-	keyLock map[string]*sync.Mutex
+	mu            sync.Mutex
+	tasks         []*Task
+	seq           int
+	claimed       map[string]bool
+	defaultClient *http.Client
+	runSem        chan struct{}
+	keyMu         sync.Mutex
+	keyLock       map[string]*keyLockEntry
+}
+
+// keyLockEntry is a refcounted per-key mutex: refs counts the holder plus
+// every waiter that has looked the entry up, so the map entry can be
+// deleted the moment the last user releases it (no unbounded growth
+// across distinct titles/URLs, and no waiter can be stranded on an
+// orphaned mutex while a newcomer creates a second one for the same key).
+type keyLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func NewManager(dir string, ff *ffmpeg.Tool) *Manager {
 	return &Manager{Dir: dir, FFmpeg: ff, Client: safeClient(),
-		claimed: map[string]bool{}, keyLock: map[string]*sync.Mutex{}}
+		claimed: map[string]bool{}, keyLock: map[string]*keyLockEntry{}}
 }
 
+// safeClient is the media-download shape of the shared safehttp
+// factory: SSRF-safe dialer, no proxy chaining, per-host connection
+// cap 8. Redirects are re-validated per request in fetchOnce.
 func safeClient() *http.Client {
-	return &http.Client{Transport: &http.Transport{
-		DialContext:           rules.SafeDialContext,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ExpectContinueTimeout: 5 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		Proxy:                 nil,
-	}}
+	return safehttp.NewClient(safehttp.Options{MaxConnsPerHost: 8})
 }
 
 func (m *Manager) client() *http.Client {
 	if m.Client != nil {
 		return m.Client
 	}
-	return safeClient()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.defaultClient == nil {
+		m.defaultClient = safeClient()
+	}
+	return m.defaultClient
+}
+
+// acquireRun takes a concurrency slot, honouring ctx cancellation while
+// queued. The returned release must be called exactly once.
+func (m *Manager) acquireRun(ctx context.Context) (func(), error) {
+	m.mu.Lock()
+	if m.runSem == nil {
+		n := m.MaxConcurrent
+		if n <= 0 {
+			n = 4
+		}
+		m.runSem = make(chan struct{}, n)
+	}
+	sem := m.runSem
+	m.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (m *Manager) idleTimeout() time.Duration {
@@ -156,14 +203,31 @@ func (m *Manager) Enqueue(ctx context.Context, item capture.Item, mode Mode) *Ta
 	if mode != ModeAudio && mode != ModeVideoAudio {
 		mode = ModeVideo
 	}
+	maxQueued := m.MaxQueued
+	if maxQueued <= 0 {
+		maxQueued = 64
+	}
 	m.mu.Lock()
+	active := 0
+	for _, existing := range m.tasks {
+		if existing.Status != "done" && existing.Status != "failed" {
+			active++
+		}
+	}
 	m.seq++
 	t := &Task{ID: fmt.Sprintf("t%d", m.seq), Title: item.Title, Mode: mode, Status: "queued", CreatedAt: time.Now()}
+	if active >= maxQueued {
+		t.Status = "failed"
+		t.Error = fmt.Sprintf("下载队列已满（%d 个任务进行中），请等已有任务完成后再试", active)
+	}
 	m.tasks = append(m.tasks, t)
 	if len(m.tasks) > 200 { // cap task history
 		m.tasks = append([]*Task(nil), m.tasks[len(m.tasks)-200:]...)
 	}
 	m.mu.Unlock()
+	if t.Status == "failed" {
+		return t
+	}
 	go m.run(ctx, t, item)
 	return t
 }
@@ -184,19 +248,35 @@ func (m *Manager) set(t *Task, status string, progress float64, err error) {
 }
 
 // lockKey serializes tasks that would share a .part / output base name.
+// The returned unlock is idempotent and removes the map entry when the
+// last holder/waiter for the key is done, so keyLock stays bounded by
+// the number of keys actively in use.
 func (m *Manager) lockKey(key string) func() {
 	m.keyMu.Lock()
 	if m.keyLock == nil {
-		m.keyLock = map[string]*sync.Mutex{}
+		m.keyLock = map[string]*keyLockEntry{}
 	}
-	l, ok := m.keyLock[key]
+	e, ok := m.keyLock[key]
 	if !ok {
-		l = &sync.Mutex{}
-		m.keyLock[key] = l
+		e = &keyLockEntry{}
+		m.keyLock[key] = e
 	}
+	e.refs++ // claim before blocking: entry survives while we wait
 	m.keyMu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	e.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			m.keyMu.Lock()
+			e.refs--
+			if e.refs == 0 {
+				delete(m.keyLock, key)
+			}
+			m.keyMu.Unlock()
+		})
+	}
 }
 
 // claimPath returns a unique path and claims it against concurrent tasks
@@ -226,6 +306,12 @@ func expectedSize(item capture.Item) int64 {
 }
 
 func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
+	release, err := m.acquireRun(ctx)
+	if err != nil {
+		m.set(t, "failed", -1, fmt.Errorf("任务在排队时被取消: %w", err))
+		return
+	}
+	defer release()
 	if err := m.ValidateURL(item.MediaURL); err != nil {
 		m.set(t, "failed", -1, err)
 		return
@@ -358,7 +444,13 @@ type partMeta struct {
 
 func loadMeta(dest string) partMeta {
 	var meta partMeta
-	if b, err := os.ReadFile(dest + ".meta.json"); err == nil {
+	f, err := os.Open(dest + ".meta.json")
+	if err != nil {
+		return meta
+	}
+	defer f.Close()
+	// Bounded read: a corrupt/oversized sidecar must not be slurped whole.
+	if b, err := io.ReadAll(io.LimitReader(f, 64<<10)); err == nil {
 		json.Unmarshal(b, &meta)
 	}
 	return meta
@@ -366,9 +458,22 @@ func loadMeta(dest string) partMeta {
 
 func saveMeta(dest string, meta partMeta) {
 	b, _ := json.Marshal(meta)
-	tmp := dest + ".meta.json.tmp"
-	if os.WriteFile(tmp, b, 0o600) == nil {
-		os.Rename(tmp, dest+".meta.json")
+	f, err := os.CreateTemp(filepath.Dir(dest), ".wcd-meta-*")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dest+".meta.json"); err != nil {
+		os.Remove(tmp)
 	}
 }
 
@@ -552,6 +657,14 @@ func (m *Manager) fetchOnce(ctx context.Context, rawURL, dest string, expectedTo
 			if total > 0 && done > total {
 				f.Close()
 				return false, true, fmt.Errorf("下载字节超过声明总长，重新下载")
+			}
+			if expectedTotal > 0 && done > expectedTotal {
+				f.Close()
+				return false, false, fmt.Errorf("下载字节超过预期总长 %d，拒绝继续", expectedTotal)
+			}
+			if done > maxDownloadBytes {
+				f.Close()
+				return false, false, fmt.Errorf("下载超过安全上限 %d 字节，拒绝继续", maxDownloadBytes)
 			}
 			if progress != nil {
 				progress(done, total)

@@ -14,7 +14,9 @@ GitHub URL when --enzonic-base/--pluwen-base are given; the sha256 in this
 manifest is the trust anchor regardless of which mirror serves the bytes.
 Signing: if WCD_MANIFEST_SIGNING_KEY (base64 Ed25519 seed, from CI secret)
 is present the manifest is signed; otherwise it is emitted unsigned and
-the app treats executable components as notify-only (see COMPONENTS.md).
+the app REFUSES it (fail-closed while no release public key is pinned;
+only explicit developer mode WCD_ALLOW_UNSIGNED_MANIFEST=1 accepts an
+unsigned manifest). Never fabricate a signing key here.
 """
 import argparse
 import base64
@@ -34,9 +36,12 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def asset_entry(platform, arch, urls, sha, size, archive, extract, smoke=None):
+def asset_entry(platform, arch, urls, sha, size, archive, extract, smoke=None,
+                max_bytes=0):
     e = {"platform": platform, "arch": arch, "urls": urls, "sha256": sha,
          "size_bytes": size, "archive": archive, "extract": extract}
+    if max_bytes:
+        e["max_bytes"] = max_bytes
     if smoke:
         e["smoke_args"] = smoke
     return e
@@ -51,6 +56,16 @@ def main():
     ap.add_argument("--pluwen-base", default="")
     ap.add_argument("--out", default="components-manifest.json")
     args = ap.parse_args()
+    # Values interpolated into URLs must not smuggle paths/queries.
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.github_repo):
+        ap.error("--github-repo must be owner/repo")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+-]*", args.app_version):
+        ap.error("--app-version contains illegal characters")
+    for flag, base_url in (("--enzonic-base", args.enzonic_base),
+                           ("--pluwen-base", args.pluwen_base)):
+        if base_url and not base_url.startswith("https://"):
+            ap.error(f"{flag} must be https")
 
     with open(os.path.join(ROOT, "packaging", "components.lock.json"), encoding="utf-8") as f:
         lock = json.load(f)
@@ -91,7 +106,15 @@ def main():
         assets = []
         for a in comp["assets"]:
             if a.get("status") != "pinned":
-                continue
+                continue  # pending-pin (incl. Mac FFmpeg): never advertised
+            if a.get("extra_assets"):
+                # The manifest asset model carries one archive; silently
+                # dropping extra archives would advertise an incomplete
+                # component. Fail loudly until the model supports them.
+                print(f"{comp['id']} {a['platform']}/{a['arch']}: pinned asset "
+                      "has extra_assets the manifest cannot represent yet",
+                      file=sys.stderr)
+                return 1
             extract = {}
             for member, dest in a["extract"].items():
                 # staging dest is <component-dir>/<file>; component install
@@ -103,7 +126,7 @@ def main():
             assets.append(asset_entry(
                 a["platform"], a["arch"], [a["url"]], a["sha256"].lower(),
                 a.get("size_bytes_approx", 0), a.get("archive", "zip"),
-                extract, smoke))
+                extract, smoke, a.get("max_download_bytes", 0)))
         components.append({
             "id": comp["id"], "name": comp["name"], "version": comp["version"],
             "license": comp.get("license"), "homepage": comp.get("homepage"),
@@ -142,7 +165,8 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
     print(f"manifest written: {args.out} "
-          f"({len(components)} components, unsigned)")
+          f"({len(components)} components, unsigned — app refuses unsigned "
+          "manifests fail-closed until the release key is pinned/signed)")
     return 0
 
 

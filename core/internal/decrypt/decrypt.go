@@ -126,6 +126,9 @@ func (s *isaac64) nextWord() uint64 {
 
 // Keystream returns n keystream bytes for the given decodeKey.
 func Keystream(key uint64, n int) []byte {
+	if n <= 0 {
+		return nil
+	}
 	s := newISAAC64(key)
 	out := make([]byte, 0, n)
 	var buf [8]byte
@@ -264,7 +267,10 @@ func VerifyMP4(path string) error {
 	var off int64
 	sawMoovOrMdat := false
 	first := true
-	for off+8 <= size {
+	// off <= size is the loop invariant; compare against size-off (never
+	// off+boxSize) so a largesize near MaxInt64 cannot wrap negative and
+	// slip past the bounds check.
+	for size-off >= 8 {
 		hdr := make([]byte, 8)
 		if _, err := f.ReadAt(hdr, off); err != nil {
 			return fmt.Errorf("MP4 box 头读取失败: %w", err)
@@ -274,6 +280,9 @@ func VerifyMP4(path string) error {
 		headerLen := int64(8)
 		switch boxSize {
 		case 1: // 64-bit largesize
+			if size-off < 16 {
+				return fmt.Errorf("MP4 largesize 头被截断")
+			}
 			ext := make([]byte, 8)
 			if _, err := f.ReadAt(ext, off+8); err != nil {
 				return fmt.Errorf("MP4 largesize 读取失败")
@@ -290,7 +299,7 @@ func VerifyMP4(path string) error {
 				return fmt.Errorf("MP4 box %q 大小不合法: %d", typ, boxSize)
 			}
 		}
-		if off+boxSize > size {
+		if boxSize > size-off {
 			return fmt.Errorf("MP4 box %q 超出文件尾（疑似截断/拼包）", typ)
 		}
 		if first {

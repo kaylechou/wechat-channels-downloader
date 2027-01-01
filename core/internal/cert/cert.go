@@ -6,7 +6,28 @@
 // an ERROR, never a silent regeneration (a new CA would not be trusted by
 // the OS and the old trust entry would linger). Generation happens only
 // when neither file exists. The root is restricted to cert signing for
-// server authentication with pathlen 0; leaf cache is capped.
+// server authentication with pathlen 0 and a critical NameConstraints
+// extension permitting only the MITM whitelist domains (see
+// PermittedDomains), so even a leaked key cannot mint browser-trusted
+// leaves for arbitrary sites; leaf cache is capped.
+//
+// Migration: CAs generated before NameConstraints existed have no such
+// extension. They keep loading (never silently deleted or rotated —
+// removing user trust unasked would break capture and surprise the user);
+// detect reports them via ca_name_constrained=false plus a warning, and
+// the user can rotate explicitly with `wcd ca uninstall` + `wcd ca ensure`
+// (then re-install trust at next capture start). If the signed rules ever
+// add an MITM host outside PermittedDomains, LeafFor refuses it and the
+// CA must be rotated the same way — widening PermittedDomains alone does
+// not change already-installed roots.
+//
+// Key file permissions: 0600 on Unix (verified after chmod). On
+// Windows Go mode bits do not set an ACL, so EnsureCA additionally
+// restricts the key file's DACL to the current user plus SYSTEM via
+// the inbox icacls.exe (standard library only, no x/sys; see
+// icaclsPlan in store.go and keyfile_windows.go). That path is
+// compile-verified for Windows but not yet exercised on a real
+// Windows machine; failure fails closed either way.
 package cert
 
 import (
@@ -28,6 +49,39 @@ import (
 )
 
 const maxLeafCache = 128
+
+// PermittedDomains is the minimal NameConstraints set for newly generated
+// roots: exactly the MITM whitelist in rules/channels-rules.json and
+// rules.Default() (a name constraint on a domain also covers its
+// subdomains, matching rules.HostMatchesPattern). Keep in sync with the
+// rules whitelist; media-only hosts need no leaf and are excluded.
+var PermittedDomains = []string{
+	"channels.weixin.qq.com",
+	"liteapp.weixin.qq.com",
+	"finder.video.qq.com",
+}
+
+// NameConstrained reports whether this root carries permitted-DNS name
+// constraints. False for a zero CA and for pre-constraint legacy roots.
+func (c *CA) NameConstrained() bool {
+	return c != nil && c.cert != nil && len(c.cert.PermittedDNSDomains) > 0
+}
+
+// hostPermitted reports whether host is inside the root's permitted DNS
+// domains. An unconstrained (legacy) root permits everything here; the
+// proxy whitelist remains the gate for those.
+func (c *CA) hostPermitted(host string) bool {
+	if c == nil || c.cert == nil || len(c.cert.PermittedDNSDomains) == 0 {
+		return true
+	}
+	for _, d := range c.cert.PermittedDNSDomains {
+		d = strings.ToLower(strings.TrimPrefix(d, "."))
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
 
 type CA struct {
 	cert    *x509.Certificate
@@ -127,6 +181,11 @@ func EnsureCA(dir string) (*CA, error) {
 		if err != nil {
 			return nil, fmt.Errorf("现有 CA 不可用，拒绝静默重新生成: %w", err)
 		}
+		// Tighten an existing key too (older builds / copied-in files
+		// may carry looser modes or ACLs); fail closed if we cannot.
+		if err := hardenKeyFile(ca.KeyPath()); err != nil {
+			return nil, err
+		}
 		ca.cert, ca.key, ca.certPEM = c, k, certPEM
 		return ca, nil
 	}
@@ -140,15 +199,17 @@ func EnsureCA(dir string) (*CA, error) {
 	}
 	serial.Add(serial, big.NewInt(1))
 	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "WCD Local CA (WeChat Channels Downloader)", Organization: []string{"WCD"}},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().AddDate(3, 0, 0),
-		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		MaxPathLenZero:        true, // pathlen 0: may sign leaves, not sub-CAs
+		SerialNumber:                serial,
+		Subject:                     pkix.Name{CommonName: "WCD Local CA (WeChat Channels Downloader)", Organization: []string{"WCD"}},
+		NotBefore:                   time.Now().Add(-time.Hour),
+		NotAfter:                    time.Now().AddDate(3, 0, 0),
+		IsCA:                        true,
+		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid:       true,
+		MaxPathLenZero:              true, // pathlen 0: may sign leaves, not sub-CAs
+		PermittedDNSDomainsCritical: true,
+		PermittedDNSDomains:         append([]string(nil), PermittedDomains...),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -162,6 +223,10 @@ func EnsureCA(dir string) (*CA, error) {
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	// O_EXCL: never overwrite CA material that appeared meanwhile.
 	if err := writeNewFile(ca.KeyPath(), keyPEM, 0o600); err != nil {
+		return nil, err
+	}
+	if err := hardenKeyFile(ca.KeyPath()); err != nil {
+		os.Remove(ca.KeyPath())
 		return nil, err
 	}
 	if err := writeNewFile(ca.CertPath(), certPEM, 0o644); err != nil {
@@ -218,6 +283,12 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 	if !validLeafHost(host) {
 		return nil, fmt.Errorf("leaf 主机名不合法: %q", host)
 	}
+	if !c.hostPermitted(host) {
+		// Issuing anyway would produce a leaf every client rejects under
+		// the root's NameConstraints; fail loudly so rules/CA rotation
+		// is handled explicitly instead of as a mysterious TLS error.
+		return nil, fmt.Errorf("主机 %s 不在本地 CA 的域名约束 %v 内；规则新增域名需轮换 CA（wcd ca uninstall 后重新生成并安装信任）", host, c.cert.PermittedDNSDomains)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if leaf, ok := c.leafs[host]; ok {
@@ -226,6 +297,7 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 			return leaf, nil
 		}
 		delete(c.leafs, host)
+		c.removeFromOrder(host) // keep order in sync; stale keys must not accumulate
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -261,14 +333,39 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 	if c.leafs == nil {
 		c.leafs = map[string]*tls.Certificate{}
 	}
-	for len(c.leafs) >= maxLeafCache && len(c.order) > 0 {
+	for len(c.leafs) >= maxLeafCache {
+		if len(c.order) == 0 {
+			// Defensive: order/leafs desync must not defeat the cap.
+			for k := range c.leafs {
+				delete(c.leafs, k)
+				break
+			}
+			continue
+		}
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		delete(c.leafs, oldest)
 	}
 	c.leafs[host] = leaf
+	c.removeFromOrder(host) // exactly one order entry per cached host
 	c.order = append(c.order, host)
 	return leaf, nil
+}
+
+// removeFromOrder drops every order entry for host (caller holds c.mu,
+// except tests). Keeps len(order) == len(leafs) invariant.
+func (c *CA) removeFromOrder(host string) {
+	kept := c.order[:0]
+	for _, h := range c.order {
+		if h != host {
+			kept = append(kept, h)
+		}
+	}
+	// Zero the tail so dropped strings are not retained by the array.
+	for i := len(kept); i < len(c.order); i++ {
+		c.order[i] = ""
+	}
+	c.order = kept
 }
 
 // Remove deletes CA material from disk. OS trust-store removal is handled

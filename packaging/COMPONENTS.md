@@ -43,10 +43,27 @@ Mac 包禁止发布，也不用 Intel 版冒充原生。Aria2c Windows 1.37.0 �
 钉住（官方 ZIP，sha256 `67d01530…9b288`）；Mac 版官方包未核实前
 不提供自动安装，核心原生分片兜底。
 
-许可证：gyan essentials 含 libx264 等 GPL 组件，整体 GPL-3.0-or-later；
-随包附 `ffmpeg/LICENSE` 与 `components-provenance.json`（来源/版本/
-哈希），源码获取指向 ffmpeg.org 与构建源。aria2c 为 GPL-2.0-or-later，
-同样附来源记录。FFmpeg 以独立进程调用，不链接进核心。
+许可证（M-07 合规整合，2027-01-01）：
+
+- 本软件本体：专有、保留所有权利，见仓库根 `LICENSE`（开源许可证
+  未由版权所有者选定，不得擅自按 MIT/GPL 授权本项目）。
+- FFmpeg：gyan essentials 含 libx264 等 GPL 组件，整体
+  GPL-3.0-or-later；随包附 `ffmpeg/LICENSE`（GPL 全文）与
+  `components-provenance.json`（来源/版本/哈希）。对应源码：
+  ffmpeg.org 官方源码 + gyan.dev 构建源（Mac 为 evermeet.cx /
+  osxexperts.net），链接汇总在根目录 `NOTICE` 与
+  `THIRD_PARTY_NOTICES.md`。FFmpeg 以独立进程调用，不链接进
+  核心；分发二进制时必须同时提供许可证文本与源码获取方式
+  （NOTICE + THIRD_PARTY_NOTICES.md + ffmpeg/LICENSE 随包，
+  构建脚本已复制）。GPL 分发方案 A（现行：独立进程+随包
+  履约）/B（长期：按需下载或 LGPL 替代）与对应源码履约
+  未尽事项见 THIRD_PARTY_NOTICES.md，公开发布前须确认。
+- aria2c：GPL-2.0-or-later，官方 Release 原版，源码
+  github.com/aria2/aria2，见 NOTICE / THIRD_PARTY_NOTICES.md。
+- Qt 6 运行时：LGPL-3.0-or-later，动态链接、未修改，随包部署运行库。
+- 构建脚本（build-windows.ps1 / build-macos.sh）把根目录 `LICENSE`、
+  `NOTICE` 与 `THIRD_PARTY_NOTICES.md` 一并复制进 staging/.app；
+  漏带即为合规缺陷，不得发版。
 
 ## 信任锚（修审计 P1：同源哈希）
 

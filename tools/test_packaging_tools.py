@@ -49,6 +49,46 @@ def main():
         except SystemExit:
             pass
 
+        # H-03/I-03: actual-byte streaming limits + permissions.
+        big = os.path.join(td, "big.zip")
+        with zipfile.ZipFile(big, "w") as zf:
+            zf.writestr("ffmpeg", b"x" * 100)
+            zf.writestr("LICENSE", b"gpl")
+        old_file, old_total, old_entries = (fc.MAX_EXTRACT_FILE_BYTES,
+                                            fc.MAX_EXTRACT_BYTES, fc.MAX_ENTRIES)
+        try:
+            fc.MAX_EXTRACT_FILE_BYTES, fc.MAX_EXTRACT_BYTES = 10, 1 << 20
+            stage2 = os.path.join(td, "stage2")
+            try:
+                fc.extract_allowlist(big, stage2, {"ffmpeg": "ffmpeg"})
+                raise AssertionError("per-file oversize must be rejected")
+            except SystemExit:
+                pass
+            assert not os.path.exists(os.path.join(stage2, "ffmpeg")), \
+                "partial oversize file must be cleaned up"
+            fc.MAX_EXTRACT_FILE_BYTES, fc.MAX_EXTRACT_BYTES = 1 << 20, 50
+            try:
+                fc.extract_allowlist(big, stage2,
+                                     {"ffmpeg": "ffmpeg", "LICENSE": "LICENSE"})
+                raise AssertionError("total oversize must be rejected")
+            except SystemExit:
+                pass
+            fc.MAX_EXTRACT_BYTES, fc.MAX_ENTRIES = 1 << 20, 1
+            try:
+                fc.extract_allowlist(big, stage2, {"ffmpeg": "ffmpeg"})
+                raise AssertionError("entry-count cap must be enforced")
+            except SystemExit:
+                pass
+        finally:
+            (fc.MAX_EXTRACT_FILE_BYTES, fc.MAX_EXTRACT_BYTES,
+             fc.MAX_ENTRIES) = old_file, old_total, old_entries
+        stage3 = os.path.join(td, "stage3")
+        fc.extract_allowlist(big, stage3,
+                             {"ffmpeg": "ffmpeg", "LICENSE": "LICENSE"})
+        if os.name != "nt":
+            assert oct(os.stat(os.path.join(stage3, "ffmpeg")).st_mode)[-3:] == "755"
+            assert oct(os.stat(os.path.join(stage3, "LICENSE")).st_mode)[-3:] == "644"
+
         # Staging verification: build a minimal windows staging tree.
         win = os.path.join(td, "win")
         for rel in ["WeChatChannelsDownloader.exe", "wcd.exe", "Qt6Core.dll",
@@ -70,6 +110,17 @@ def main():
                 "--platform", "windows", "--staging", win)
         assert r.returncode == 1, "private key in staging must fail"
         os.remove(os.path.join(win, "ca-key.pem"))
+        # Symlink payload must fail verification (and portable packing).
+        if os.name != "nt":
+            os.symlink("/etc/hostname", os.path.join(win, "evil-link"))
+            r = run(os.path.join(ROOT, "tools", "verify_staging.py"),
+                    "--platform", "windows", "--staging", win)
+            assert r.returncode == 1, "symlink in staging must fail"
+            r = run(os.path.join(ROOT, "tools", "make_portable.py"),
+                    "--staging", win, "--out", os.path.join(td, "evil.zip"),
+                    "--version", "9.9.9")
+            assert r.returncode == 1, "portable packer must refuse symlinks"
+            os.remove(os.path.join(win, "evil-link"))
 
         # Portable zip carries marker + payload.
         out = os.path.join(td, "portable.zip")
@@ -96,6 +147,17 @@ def main():
                 assert all(u.startswith("https://") for u in asset["urls"])
         # Mac ffmpeg is pending-pin: must NOT be advertised.
         assert all(a["platform"] == "windows" for a in by_id["ffmpeg"]["assets"])
+        # Lockfile download cap is carried into the manifest.
+        assert by_id["ffmpeg"]["assets"][0]["max_bytes"] == 268435456
+        # URL-smuggling inputs are refused.
+        r = run(os.path.join(ROOT, "tools", "make_manifest.py"),
+                "--app-version", "9.9.9", "--github-repo", "a/b/../../evil",
+                "--out", os.path.join(td, "m2.json"))
+        assert r.returncode != 0
+        r = run(os.path.join(ROOT, "tools", "make_manifest.py"),
+                "--app-version", "9.9.9", "--enzonic-base", "http://mirror.example",
+                "--out", os.path.join(td, "m3.json"))
+        assert r.returncode != 0
 
         # Core-only staging + core portable zip (honest labelling).
         core_stage = os.path.join(td, "core-stage")

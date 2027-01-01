@@ -17,10 +17,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"wcd/internal/safehttp"
 )
 
 // MirrorConfig holds the ordered download bases for release assets.
@@ -43,10 +46,10 @@ func (c MirrorConfig) AssetURLs(assetName, githubURL string) []string {
 	}
 	for _, base := range []string{c.EnzonicBase, c.PluwenBase} {
 		base = strings.TrimRight(strings.TrimSpace(base), "/")
-		if base == "" {
-			continue
+		if base == "" || validateHTTPSURL(base) != nil {
+			continue // unconfigured or non-https/private mirror: skipped
 		}
-		urls = append(urls, base+"/"+assetName)
+		urls = append(urls, base+"/"+url.PathEscape(assetName))
 	}
 	return urls
 }
@@ -66,6 +69,9 @@ func DownloadVerified(ctx context.Context, urls []string, dest, wantSHA256 strin
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
+	if maxBytes > HardMaxBytes {
+		maxBytes = HardMaxBytes
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
@@ -80,9 +86,58 @@ func DownloadVerified(ctx context.Context, urls []string, dest, wantSHA256 strin
 	return fmt.Errorf("全部下载源失败: %s", strings.Join(errs, "; "))
 }
 
+// transportOverride lets tests in this package inject an httptest
+// transport (self-signed loopback server). It is nil in production,
+// where safeTransport is always used; the redirect/URL policy below
+// applies either way, so injecting a transport is not a policy bypass.
+var transportOverride http.RoundTripper
+
+// safeTransport is the production transport for every update download:
+// SafeDialContext rejects loopback/private/link-local resolved IPs and
+// dials the validated IP (no DNS-rebinding window), Proxy is nil so
+// environment proxies cannot reroute component bytes.
+func safeTransport() *http.Transport {
+	return safehttp.NewTransport(safehttp.Options{
+		ResponseHeaderTimeout: 60 * time.Second,
+		MaxIdleConns:          4, MaxConnsPerHost: 4,
+	})
+}
+
+// newSafeClient builds the only client shape update traffic may use:
+// safe transport (or the test override), a hard timeout, and a redirect
+// policy refusing non-https and loopback/private targets. Hostnames
+// that resolve to forbidden IPs are refused at dial time by
+// SafeDialContext; the redirect check additionally refuses literal
+// forbidden IPs and local names up front.
+func newSafeClient(timeout time.Duration) *http.Client {
+	if transportOverride != nil {
+		// Test-only injected transport; redirect policy still applies.
+		return &http.Client{
+			Transport:     transportOverride,
+			Timeout:       timeout,
+			CheckRedirect: safehttp.HTTPSRedirectPolicy,
+		}
+	}
+	// Pooled per timeout shape: repeated checks/downloads reuse one
+	// transport instead of rebuilding (and leaking) one per call.
+	return safehttp.SharedClient(fmt.Sprintf("update-%s", timeout), safehttp.Options{
+		Timeout: timeout, HTTPSOnlyRedirects: true,
+		ResponseHeaderTimeout: 60 * time.Second,
+		MaxIdleConns:          4, MaxConnsPerHost: 4,
+	})
+}
+
+// validateHTTPSURL requires an https URL with a public host: no
+// credentials, no loopback/private/link-local IP literal, no local
+// hostname. DNS names are additionally checked on the resolved IP by
+// SafeDialContext at dial time.
+func validateHTTPSURL(raw string) error {
+	return safehttp.ValidateHTTPSURL(raw)
+}
+
 func downloadOne(ctx context.Context, rawURL, dest, wantSHA256 string, maxBytes int64) error {
-	if !strings.HasPrefix(rawURL, "https://") {
-		return fmt.Errorf("%s: 只允许 https", rawURL)
+	if err := validateHTTPSURL(rawURL); err != nil {
+		return err
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -90,7 +145,7 @@ func downloadOne(ctx context.Context, rawURL, dest, wantSHA256 string, maxBytes 
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newSafeClient(10 * time.Minute).Do(req)
 	if err != nil {
 		return fmt.Errorf("%s: %w", rawURL, err)
 	}

@@ -11,6 +11,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -24,10 +25,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"errors"
 
 	"wcd/internal/api"
 	"wcd/internal/capture"
@@ -39,6 +43,8 @@ import (
 	"wcd/internal/repair"
 	"wcd/internal/rules"
 )
+
+func runtimeGOOS() string { return runtime.GOOS }
 
 func dataDir() string {
 	if d := os.Getenv("WCD_DATA_DIR"); d != "" {
@@ -88,7 +94,8 @@ func usage() {
   wcd decrypt -key N -in enc.mp4 -out out.mp4                    解密已下载的加密文件
   wcd download -url URL [-key N] [-audio] [-out DIR] [-timeout 2h]  直接下载并解密
   wcd repair patch|restore|show [-config PATH]                   engineConfig 兼容模式
-  wcd ca ensure|remove|uninstall                                 本地根证书生成/删除/卸载信任
+  wcd repair --restore-all [--data-dir DIR]                      独立恢复：系统代理事务+证书信任+engineConfig（幂等，崩溃残留用）
+  wcd ca ensure|remove|uninstall [--files-only]                  本地根证书生成/删除（默认同时撤系统信任）
   wcd cleanup --uninstall                                        卸载钩子：还原系统代理+删信任+还原 engineConfig（幂等）
   wcd version`)
 }
@@ -101,45 +108,110 @@ func ffmpegTool() *ffmpeg.Tool {
 	return ff
 }
 
+const minTokenLen = 16
+
+func validateToken(token, source string) (string, error) {
+	token = strings.TrimSpace(token)
+	if len(token) < minTokenLen {
+		return "", fmt.Errorf("%s token 太短（至少 %d 字符）", source, minTokenLen)
+	}
+	return token, nil
+}
+
+// writeTokenFile writes the generated token with O_EXCL so it never
+// follows a pre-planted symlink or truncates another instance's file.
+// A stale regular file from a previous run is removed and retried once;
+// a symlink is refused outright.
+func writeTokenFile(path, token string) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			if _, err := f.WriteString(token + "\n"); err != nil {
+				f.Close()
+				os.Remove(path)
+				return err
+			}
+			if err := f.Close(); err != nil {
+				os.Remove(path)
+				return err
+			}
+			return nil
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+		fi, lerr := os.Lstat(path)
+		if lerr != nil {
+			return lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("api-token 路径不是普通文件，拒绝写入: %s", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("api-token 文件被占用，无法独占创建: %s", path)
+}
+
+// removeTokenFileIfOurs deletes the token file only if it still holds
+// exactly this run's token (another instance may have replaced it).
+func removeTokenFileIfOurs(path, token string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if bytes.Equal(bytes.TrimSpace(b), []byte(token)) {
+		os.Remove(path)
+	}
+}
+
 // readToken resolves the API token without ever printing it. With
 // tokenStdin, the first stdin line is the token and the rest of stdin is
 // watched for EOF (parent UI gone => restore network and exit).
-func readToken(tokenStdin bool) (string, error) {
+// The returned cleanup removes a generated api-token file at exit; it is
+// a no-op for stdin/env tokens (the Qt UI reads its token from itself,
+// and env tokens are the operator's). Cleanup runs after HTTP shutdown,
+// so a manual client can read the file for the whole run.
+func readToken(tokenStdin bool) (string, func(), error) {
+	noop := func() {}
 	if tokenStdin {
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		// NOTE: the buffered reader may hold bytes past the newline; the Qt
 		// UI writes only the token line, then keeps the pipe open, so no
 		// payload is lost. EOF watching uses the raw fd below.
 		token := strings.TrimSpace(line)
-		if token == "" {
-			if err != nil {
-				return "", fmt.Errorf("从 stdin 读取 token 失败: %w", err)
-			}
-			return "", fmt.Errorf("stdin token 为空")
+		if token == "" && err != nil {
+			return "", noop, fmt.Errorf("从 stdin 读取 token 失败: %w", err)
 		}
-		if len(token) < 16 {
-			return "", fmt.Errorf("stdin token 太短（至少 16 字符）")
+		token, err = validateToken(token, "stdin")
+		if err != nil {
+			return "", noop, err
 		}
-		return token, nil
+		return token, noop, nil
 	}
 	if token := os.Getenv("WCD_TOKEN"); token != "" {
-		return token, nil
+		token, err := validateToken(token, "WCD_TOKEN")
+		if err != nil {
+			return "", noop, err
+		}
+		return token, noop, nil
 	}
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", err
+		return "", noop, err
 	}
 	token := hex.EncodeToString(b)
 	dir := dataDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+		return "", noop, err
 	}
 	path := filepath.Join(dir, "api-token")
-	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
-		return "", err
+	if err := writeTokenFile(path, token); err != nil {
+		return "", noop, err
 	}
 	log.Printf("未提供 token：已生成随机 token 并写入 %s（0600），API 请求需带 X-Token 头", path)
-	return token, nil
+	return token, func() { removeTokenFileIfOurs(path, token) }, nil
 }
 
 func cmdServe(args []string) {
@@ -174,10 +246,11 @@ func cmdServe(args []string) {
 			log.Printf("规则加载失败（%v），用内置规则", err)
 		}
 	}
-	token, err := readToken(*tokenStdin)
+	token, cleanupToken, err := readToken(*tokenStdin)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer cleanupToken() // after HTTP shutdown below; see readToken
 	caDir := filepath.Join(dataDir(), "ca")
 	store := capture.NewStore()
 	// CA is ensured lazily at capture start; the proxy is not started until
@@ -200,13 +273,24 @@ func cmdServe(args []string) {
 	if err != nil {
 		log.Fatalf("API 端口监听失败: %v", err)
 	}
-	// Heal a previous crashed session: a leftover backup means the system
-	// proxy may still point at a dead proxy. Restore before serving.
-	if _, err := os.Stat(srv.SysProxyBackup); err == nil {
+	// Heal a previous crashed session before serving: a non-CLEAN
+	// runtime-state transaction (or legacy backup) means the system
+	// proxy may still point at a dead proxy. Restore is transactional
+	// and verified; failure keeps the snapshot and tells the user the
+	// independent recovery entry instead of guessing.
+	if tx, residue, rerr := proxy.Residue(srv.SysProxyBackup); residue {
+		phase := "未知"
+		if tx != nil {
+			phase = string(tx.Phase)
+		}
+		log.Printf("检测到上次代理事务残留（阶段 %s），尝试自动还原…", phase)
+		if rerr != nil {
+			log.Printf("事务状态损坏: %v", rerr)
+		}
 		if err := srv.RestoreAndStop(); err != nil {
-			log.Printf("警告：还原上次残留的系统代理失败: %v（请手动检查系统代理设置）", err)
+			log.Printf("警告：还原上次残留的系统代理失败: %v（快照保留，请运行 wcd repair --restore-all 或手动检查系统代理设置）", err)
 		} else {
-			log.Printf("已还原上次异常退出残留的系统代理设置")
+			log.Printf("已还原并验证上次异常退出残留的系统代理设置")
 		}
 	}
 	httpSrv := srv.HTTPServer(ln.Addr().String())
@@ -326,10 +410,50 @@ func cmdDownload(args []string) {
 	}
 }
 
+// parseRestoreAllArgs parses `repair --restore-all [--data-dir DIR]...`.
+func parseRestoreAllArgs(args []string) ([]string, error) {
+	if len(args) < 1 || (args[0] != "--restore-all" && args[0] != "-restore-all" && args[0] != "restore-all") {
+		return nil, fmt.Errorf("repair --restore-all [--data-dir DIR]")
+	}
+	var dirs []string
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--data-dir", "-data-dir":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--data-dir 需要目录参数")
+			}
+			i++
+			dirs = append(dirs, args[i])
+		default:
+			return nil, fmt.Errorf("未知 repair --restore-all 参数: %s", args[i])
+		}
+	}
+	return dirs, nil
+}
+
 func cmdRepair(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "repair patch|restore|show")
+		fmt.Fprintln(os.Stderr, "repair patch|restore|show|--restore-all")
 		os.Exit(2)
+	}
+	if args[0] == "--restore-all" || args[0] == "-restore-all" || args[0] == "restore-all" {
+		dirs, err := parseRestoreAllArgs(args)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if len(dirs) == 0 {
+			dirs = candidateDataDirs()
+		}
+		// Independent recovery entry: works without the Qt UI or a
+		// running core, e.g. after a crash left the system proxy
+		// pointing at a dead capture proxy.
+		if failures := runRestoreAll(dirs); len(failures) > 0 {
+			fmt.Fprintf(os.Stderr, "repair --restore-all 未完全成功（%d 项失败），快照保留，请按上方提示手动检查后重试\n", len(failures))
+			os.Exit(1)
+		}
+		fmt.Println("repair --restore-all 完成：系统代理、证书信任、engineConfig 均已还原验证或无需还原")
+		return
 	}
 	switch args[0] {
 	case "show", "patch", "restore":
@@ -379,53 +503,118 @@ func cmdRepair(args []string) {
 	}
 }
 
-func cmdCA(args []string) {
-	caDir := filepath.Join(dataDir(), "ca")
+// parseCAArgs parses `ca ensure|remove|uninstall [--system|--files-only]
+// [--ca-dir DIR]`. remove/uninstall revoke system trust by default;
+// --files-only is the explicit opt-out (trust entry then remains and the
+// output says so). uninstall always revokes (no --files-only).
+func parseCAArgs(args []string) (action, caDir string, system bool, err error) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "ca ensure|remove|uninstall")
+		return "", "", false, fmt.Errorf("ca ensure|remove|uninstall [--files-only] [--ca-dir DIR]")
+	}
+	action = args[0]
+	switch action {
+	case "ensure", "remove", "uninstall":
+	default:
+		return "", "", false, fmt.Errorf("未知 ca 子命令: %s（应为 ensure|remove|uninstall）", action)
+	}
+	system = action != "ensure"
+	filesOnly := false
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--system", "-system":
+			system = true
+		case "--files-only", "-files-only":
+			if action == "uninstall" {
+				return "", "", false, fmt.Errorf("ca uninstall 必须撤系统信任，不能 --files-only（只删文件用 ca remove --files-only）")
+			}
+			system = false
+			filesOnly = true
+		case "--ca-dir", "-ca-dir":
+			if i+1 >= len(args) {
+				return "", "", false, fmt.Errorf("--ca-dir 需要目录参数")
+			}
+			i++
+			caDir = args[i]
+		default:
+			return "", "", false, fmt.Errorf("未知 ca 参数: %s", args[i])
+		}
+	}
+	if action == "ensure" && filesOnly {
+		return "", "", false, fmt.Errorf("ca ensure 不接受 --files-only")
+	}
+	return action, caDir, system, nil
+}
+
+// removeCATrustAndFiles revokes trust by the on-disk ca.crt fingerprint
+// (when system) and only then deletes the files, so a revocation failure
+// keeps ca.crt for a retry instead of losing the fingerprint. With no
+// ca.crt, success requires the store to provably have no leftover entry.
+// ErrTrustUnsupported (no automatic trust on this OS) is a note, not a
+// failure. Never EnsureCA: removing must not generate a fresh CA.
+func removeCATrustAndFiles(caDir string, system bool) error {
+	if system {
+		caPath := filepath.Join(caDir, "ca.crt")
+		if _, err := os.Stat(caPath); err == nil {
+			if err := cert.RemoveTrustByCertFile(caPath); err != nil &&
+				!errors.Is(err, cert.ErrTrustUnsupported) {
+				return fmt.Errorf("移除系统信任失败（本地 CA 文件保留，可重试）: %w", err)
+			}
+		} else {
+			present, known, detail := detect.TrustPresentIn(caDir)
+			switch {
+			case known && !present:
+				// Nothing installed: idempotent success.
+			case known && present:
+				return fmt.Errorf("本地 ca.crt 已不存在，无法按指纹删除残留信任：%s", detail)
+			default:
+				if runtimeGOOS() == "windows" || runtimeGOOS() == "darwin" {
+					return fmt.Errorf("无法确认证书信任状态：%s", detail)
+				}
+				// Unsupported OS: nothing was auto-installed.
+			}
+		}
+	}
+	var errs []string
+	for _, name := range []string{"ca.crt", "ca.key"} {
+		if err := os.Remove(filepath.Join(caDir, name)); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("删除本地 CA 文件失败: %s", strings.Join(errs, "；"))
+	}
+	return nil
+}
+
+func cmdCA(args []string) {
+	action, caDir, system, err := parseCAArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	switch args[0] {
+	if caDir == "" {
+		caDir = filepath.Join(dataDir(), "ca")
+	}
+	switch action {
 	case "ensure":
 		ca, err := cert.EnsureCA(caDir)
 		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println("CA 证书:", ca.CertPath())
+		if !ca.NameConstrained() {
+			fmt.Println("提示：现有 CA 为旧版根证书（无域名约束，可继续使用）；如需轮换，先 wcd ca uninstall 再 wcd ca ensure，应用不会自动删除你的信任")
+		}
 		fmt.Println("开始捕获时核心会自动安装信任；卸载用 wcd ca uninstall")
 	case "remove", "uninstall":
-		// Never EnsureCA here: uninstalling must not generate a fresh CA.
-		// RemoveTrust works by common name; file removal is by path.
-		var errs []string
-		if args[0] == "uninstall" {
-			// RemoveTrust is by common name and needs no CA material; a zero
-			// CA avoids EnsureCA regenerating files just to delete them.
-			if err := (&cert.CA{}).RemoveTrust(); err != nil {
-				errs = append(errs, "移除系统信任失败: "+err.Error())
-			}
-			for _, name := range []string{"ca.crt", "ca.key"} {
-				if err := os.Remove(filepath.Join(caDir, name)); err != nil && !os.IsNotExist(err) {
-					errs = append(errs, err.Error())
-				}
-			}
-		} else {
-			for _, name := range []string{"ca.crt", "ca.key"} {
-				if err := os.Remove(filepath.Join(caDir, name)); err != nil && !os.IsNotExist(err) {
-					errs = append(errs, err.Error())
-				}
-			}
+		if err := removeCATrustAndFiles(caDir, system); err != nil {
+			log.Fatalf("CA %s 未完全成功: %v", action, err)
 		}
-		if len(errs) > 0 {
-			log.Fatalf("CA %s 未完全成功: %s", args[0], strings.Join(errs, "；"))
-		}
-		if args[0] == "uninstall" {
+		if system {
 			fmt.Println("系统信任与本地 CA 文件已删除")
 		} else {
-			fmt.Println("本地 CA 文件已删除（系统信任存储中的证书未动，卸载信任用 wcd ca uninstall）")
+			fmt.Println("本地 CA 文件已删除（按 --files-only 未动系统信任；撤信任用 wcd ca uninstall）")
 		}
-	default:
-		fmt.Fprintf(os.Stderr, "未知 ca 子命令: %s（应为 ensure|remove|uninstall）\n", args[0])
-		os.Exit(2)
 	}
 }
 
@@ -449,7 +638,14 @@ func saveRepairRecord(rec *repair.Record, restored bool) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(repairRecordPath(), b, 0o600)
+	if err := os.WriteFile(repairRecordPath(), b, 0o600); err != nil {
+		return err
+	}
+	if !restored && rec != nil {
+		proxy.MarkRuntimeEngineConfig(
+			filepath.Join(dataDir(), "sysproxy-backup.json"), rec.ConfigPath, rec.BackupPath)
+	}
+	return nil
 }
 
 func loadRepairRecord() *repairRecordFile {
@@ -505,6 +701,50 @@ func cmdCleanup(args []string) {
 		fmt.Fprintln(os.Stderr, "用法: wcd cleanup --uninstall")
 		os.Exit(2)
 	}
+	if failures := runRestoreAll(candidateDataDirs()); len(failures) > 0 {
+		fmt.Fprintf(os.Stderr, "cleanup 未完全成功（%d 项失败），请按上方提示手动检查后重试\n", len(failures))
+		os.Exit(1)
+	}
+	fmt.Println("cleanup 完成：系统代理、证书信任、engineConfig 均已还原或无需还原")
+}
+
+// restoreProxyDirs transactionally restores the system proxy for every
+// data dir holding a residue (non-CLEAN runtime state or legacy
+// backup). Dirs without residue are never touched — a proxy we did not
+// set is not ours to clear. Restore verifies the OS read-back before
+// deleting snapshot/backup, so a reported success is proven, and a
+// failure keeps the snapshot for the next attempt.
+func restoreProxyDirs(dirs []string) (failures []string, acted bool) {
+	for _, dir := range dirs {
+		backup := filepath.Join(dir, "sysproxy-backup.json")
+		tx, residue, rerr := proxy.Residue(backup)
+		if !residue {
+			continue
+		}
+		acted = true
+		phase := "未知"
+		if tx != nil {
+			phase = string(tx.Phase)
+		}
+		if err := proxy.RestoreSystemProxy(backup); err != nil {
+			failures = append(failures, fmt.Sprintf("还原系统代理（%s，阶段 %s）: %v", dir, phase, err))
+			fmt.Printf("[失败] 还原系统代理（%s，阶段 %s）: %v\n", dir, phase, err)
+		} else {
+			note := ""
+			if rerr != nil {
+				note = "（事务状态损坏，已按备份恢复）"
+			}
+			fmt.Printf("[完成] 还原系统代理（%s，阶段 %s，已验证）%s\n", dir, phase, note)
+		}
+	}
+	return failures, acted
+}
+
+// runRestoreAll is the shared recovery sequence behind
+// `repair --restore-all` and the NSIS `cleanup --uninstall` hook:
+// system-proxy transaction, CA trust, engineConfig. Idempotent: exit
+// failures only for steps that were needed and failed.
+func runRestoreAll(dirs []string) []string {
 	var failures []string
 	step := func(name string, err error, note string) {
 		if err != nil {
@@ -515,44 +755,70 @@ func cmdCleanup(args []string) {
 		}
 	}
 
-	// 1. System proxy: restore only when our backup exists.
-	restoredProxy := false
-	for _, dir := range candidateDataDirs() {
-		backup := filepath.Join(dir, "sysproxy-backup.json")
-		if _, err := os.Stat(backup); err != nil {
-			continue
-		}
-		if err := proxy.RestoreSystemProxy(backup); err != nil {
-			step("还原系统代理", err, "")
-		} else {
-			os.Remove(backup)
-			restoredProxy = true
-			step("还原系统代理", nil, "（已按备份还原）")
-		}
-	}
-	if !restoredProxy && len(failures) == 0 {
-		step("还原系统代理", nil, "（无本应用备份，无需还原，不盲清用户代理）")
+	// 1. System proxy transaction(s).
+	proxyFailures, acted := restoreProxyDirs(dirs)
+	failures = append(failures, proxyFailures...)
+	if !acted {
+		step("还原系统代理", nil, "（无本应用事务残留，无需还原，不盲清用户代理）")
 	}
 
-	// 2. CA trust: remove only when present (idempotent on re-run).
-	switch present, known, _ := detect.TrustPresent(); {
-	case known && !present:
-		step("删除证书信任", nil, "（信任库中无本地 CA，无需删除）")
-	case !known:
-		// Linux etc.: InstallTrust never auto-installed there.
-		step("删除证书信任", nil, "（当前系统未自动安装信任，无需删除）")
-	default:
-		step("删除证书信任", (&cert.CA{}).RemoveTrust(), "")
-	}
+	// 2. CA trust: remove by fingerprint from every candidate data dir
+	// that still holds ca.crt (idempotent). Files are kept — deleting
+	// user data is a separate explicit choice — so a failure here can
+	// be retried with the fingerprint intact.
+	step("删除证书信任", cleanupCATrustDirs(dirs), "")
 
 	// 3. engineConfig compatibility mode.
 	step("还原 engineConfig", cleanupEngineConfig(), "")
+	return failures
+}
 
-	if len(failures) > 0 {
-		fmt.Fprintf(os.Stderr, "cleanup 未完全成功（%d 项失败），请按上方提示手动检查后重试\n", len(failures))
-		os.Exit(1)
+// cleanupCATrust revokes trust for each distinct on-disk CA fingerprint
+// found under the candidate data dirs. No ca.crt anywhere: success only
+// if no leftover same-name entry exists (or this OS never auto-installed
+// trust); a leftover is a visible failure, never deleted by name.
+func cleanupCATrustDirs(dirs []string) error {
+	seen := map[string]bool{}
+	found := false
+	var errs []string
+	for _, dir := range dirs {
+		caDir := filepath.Join(dir, "ca")
+		caPath := filepath.Join(caDir, "ca.crt")
+		tp, err := cert.FingerprintOfCertFile(caPath)
+		if err != nil {
+			continue // no (parseable) CA here
+		}
+		found = true
+		if seen[tp] {
+			continue
+		}
+		seen[tp] = true
+		if present, known, _ := detect.TrustPresentIn(caDir); known && !present {
+			continue // already removed: idempotent
+		}
+		if err := cert.RemoveTrustByFingerprint(tp); err != nil &&
+			!errors.Is(err, cert.ErrTrustUnsupported) {
+			errs = append(errs, fmt.Sprintf("%s（指纹 %s）: %v", caPath, tp, err))
+		}
 	}
-	fmt.Println("cleanup 完成：系统代理、证书信任、engineConfig 均已还原或无需还原")
+	if len(errs) > 0 {
+		return fmt.Errorf("移除系统信任失败（CA 文件保留，可重试）: %s", strings.Join(errs, "；"))
+	}
+	if found {
+		return nil
+	}
+	present, known, detail := detect.TrustPresentIn(filepath.Join(dataDir(), "ca"))
+	switch {
+	case known && !present:
+		return nil
+	case known && present:
+		return fmt.Errorf("本地 ca.crt 已不存在，无法按指纹删除残留信任：%s", detail)
+	default:
+		if runtimeGOOS() == "windows" || runtimeGOOS() == "darwin" {
+			return fmt.Errorf("无法确认证书信任状态：%s", detail)
+		}
+		return nil // Linux etc.: InstallTrust never auto-installed there.
+	}
 }
 
 func cleanupEngineConfig() error {

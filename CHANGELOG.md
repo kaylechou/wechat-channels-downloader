@@ -1,5 +1,74 @@
 # Changelog
 
+## 未发布
+- [ci/合规] 第二份 docx 架构建议整合 C 路（2027-01-01，CI/供应链/
+  合规文档）：ci.yml/release.yml 顶层权限收敛为 contents: read，
+  release 拆为只读构建 job + 独立 release job（唯一 contents:
+  write，不跑构建代码，验 SHA256SUMS 后建草稿；删重复 type 键）；
+  新增 .github/dependabot.yml（github-actions+gomod 每周，tools/
+  标准库无 pip 条目）；静态门禁 job（workflow 不变量检查脚本、
+  govulncheck v1.11.0 钉版 stable 工具链扫描、ruff 0.17.8 钉版
+  E9/F63/F7/F82 子集，失败阻断）+ core Linux `go test -race`；
+  全量 ruff/format、golangci-lint、clang-format/cppcheck 因既有
+  基线缺失延期并在 ARCHITECTURE.md 标注理由（不加注定红门禁）；
+  Win/Mac 安装卸载冒烟 job 骨架（静默安装/植入代理+CA 信任/
+  卸载断言代理恢复与 CA 指纹清除，Mac 用无 FFmpeg 开发包，
+  手动/tag 触发，尚未真跑、真机未验）；windeployqt 布尔参数
+  语法复核（无值开关，注释写明）；新增 THIRD_PARTY_NOTICES.md
+  （组件版本/来源/许可证/源码、GPL 方案 A 现行与 B 长期方向、
+  对应源码履约未尽事项为发版门禁），NOTICE/LICENSE/README/
+  SECURITY/ARCHITECTURE/packaging 文档同步，构建脚本随包复制
+  THIRD_PARTY_NOTICES.md；P0–P3 路线图与退出门禁写入
+  ARCHITECTURE.md，未做项（事务化状态机、Qt 拆分、Mac 哈希
+  pending-pin、Authenticode/公证无证书、公钥未钉、可复现
+  构建）如实标注。验证：YAML 语法+不变量检查本地过、ruff
+  子集本地过；未推送 GitHub、未发 TG、未打包，CI 新 job 待
+  推送后真跑确认。
+- [audit] 外部 docx 审计整合（2027-01-01，核心三路）：C-01 证书卸载
+  按磁盘 ca.crt 指纹撤系统信任（零值 RemoveTrust 假成功根除，NSIS
+  回退改 ca uninstall 查退出码）；H-04 新根 CA 加 NameConstraints
+  最小域名集（旧 CA 提示轮换不擅自删，Win 私钥 ACL 未做如实标注）；
+  H-01 组件清单未钉公钥 fail-closed（仅 WCD_ALLOW_UNSIGNED_MANIFEST=1
+  开发放行）；H-02/H-03 更新下载专用安全 client（SafeDial/拒降级
+  重定向）+ 解压流式实际字节计数（Go/Python 两处）；M-01 冒烟按
+  可执行名定位不再选 LICENSE；M-03 API 空 token fail-closed+Host
+  回环校验；M-04 保存目录变量白名单+敏感目录拒绝；M-05 系统代理
+  三值完整备份还原+WinINet 刷新、mac 活跃服务识别；M-06 信任检测
+  按指纹、存在≠信任；L-01 decrypt 溢出、L-02 代理 Transport 池化/
+  并发上限、L-03 taskMeta/keyLock/order 清理、L-04 token 长度/
+  O_EXCL/退出清理、L-05 diag 脱敏大小写不敏感、I-03 解压权限、
+  I-04 WaitDelay。整合验证：go vet+go test ./... 13 包全过、打包
+  工具自测过、Win/Mac 交叉编译过。未推送 GitHub、真机未验；
+  详见 hidden_files/audit-2027-01-01/整合docx审计-修复报告.md。
+- [audit] 外部 docx 审计整合（2027-01-01，Qt/CI/合规路）：release.yml
+  版本输入改经 env 传入 + 严格 semver 正则校验（H-05，消除
+  PowerShell 内联 `${{ inputs.version }}` 注入；ci.yml 同类插值
+  逐一核查，tag 派生版本同样校验）；关窗 shutdown 与强杀协调
+  （M-02：30 秒还原请求回执到达前不强杀，看门狗 35 秒弹窗由用户
+  决定，校验回执 system_proxy_set/proxy_running 均为 false）；
+  新增 LICENSE（专有/保留所有权利，开源许可证待用户确认，如需改
+  开源再定）/NOTICE（FFmpeg GPL-3.0-or-later、aria2c
+  GPL-2.0-or-later、Qt LGPL 许可证与源码获取）/SECURITY.md，
+  README 文首合规与平台条款风险提示、界面首次启动一次性合规提示
+  （M-07）；WCD_CORE_PATH 校验（L-04：同目录核心优先，环境路径须
+  存在/文件名 wcd[.exe]/位于应用目录内，目录外须 WCD_DEV_MODE=1）；
+  Actions 全部固定 40 位 commit SHA（L-05，GitHub API 核实真实
+  SHA，注释保留大版本），windeployqt `--no-translations:$false`
+  无效传参修正（省略该布尔开关，部署 Qt 翻译）；捕获/任务列表
+  增量更新保留选中与滚动、防闪烁，WCD_PORT 校验 1-65535
+  （I-01/I-02/I-04 Qt 部分，未大拆单文件）。构建脚本随包复制
+  LICENSE/NOTICE 并校验版本串。未验：Qt 编译/真机、CI 真跑
+  （本机无 Qt，静态核查 + YAML 语法校验）。
+- [ci] GitHub CI 首跑（2027-01-01，run 53132931370，commit 5d4b6b6）：
+  ubuntu/macos core 与 packaging-tools 通过，windows core 在 vet+test
+  失败——4 个测试带 Unix 假设（cert/diag/repair 断言 0600/0640 模式位，
+  Windows 无此语义、报 0666；update 冒烟夹具是无后缀的 sh 脚本
+  ffmpeg，Windows 无法执行）。本地已修：权限断言按平台期望值
+  （生产代码仍请求 0600 不变），update 夹具改用测试二进制自身冒充
+  ffmpeg（Windows 带 .exe），冒烟/回滚断言不变。修复尚未推送，
+  Windows CI 重跑全绿待推送后确认；windows-package/macos-qt 两个
+  job 只在手动触发/打 tag 时跑，尚未真跑。
+
 ## 0.1.0（2027-01-01，未发版、真机未验）
 审计 P0/P1 三路修复 + 最终整合：
 - [core 安全] 代理/下载/封面 SSRF 防护（解析后 IP 校验再拨号）、媒体域名
@@ -21,7 +90,8 @@
 - [build] 版本统一 0.1.0（核心 api.Version / Qt / CMake），构建标识经
   -ldflags 注入 api.BuildID，`wcd version` 与 WCD_READY 行同时报版本+构建。
 未验：Windows/Mac 真机、微信 4.2 网页/LiteApp 双路径真实捕获、NSIS
-真打包安装卸载、Qt Win/Mac 构建运行、CI 在 GitHub 真跑；规则/组件清单
+真打包安装卸载、Qt Win/Mac 构建运行、CI windows 修复后重跑（见未发布
+节）；规则/组件清单
 发布公钥未钉（fail-closed）、Mac FFmpeg pending-pin。见 DECISIONS.md。
 
 ## 0.1.0-prototype（2027-01-01，审计前原型）

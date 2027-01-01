@@ -19,7 +19,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import sys
 import urllib.request
 import zipfile
@@ -27,7 +26,26 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_LOCK = os.path.join(ROOT, "packaging", "components.lock.json")
 MAX_ENTRIES = 512
-MAX_EXTRACT_BYTES = 1 << 30
+MAX_EXTRACT_FILE_BYTES = 512 << 20  # per-file cap, counted on actual bytes
+MAX_EXTRACT_BYTES = 1 << 30  # total cap, counted on actual bytes
+MAX_DOWNLOAD_BYTES = 1 << 30
+KNOWN_EXECUTABLES = {"ffmpeg", "ffprobe", "aria2c", "wcd",
+                     "wechatchannelsdownloader"}
+DOC_SUFFIXES = (".txt", ".md", ".json", ".license", ".rst")
+DOC_STEMS = {"license", "licence", "copying", "readme", "notice",
+             "authors", "changelog"}
+
+
+def extract_perm(dest_rel, member_mode=0):
+    """Documents/licences 0644; known executables/.exe/exec-bit 0755."""
+    base = os.path.basename(dest_rel).lower()
+    stem, dot, ext = base.rpartition(".")
+    if base.endswith(DOC_SUFFIXES) or (stem if dot else base) in DOC_STEMS:
+        return 0o644
+    name = base[:-4] if base.endswith(".exe") else base
+    if name in KNOWN_EXECUTABLES or base.endswith(".exe") or member_mode & 0o111:
+        return 0o755
+    return 0o644
 
 
 def load_lock(path):
@@ -43,17 +61,34 @@ def check_lock(lock):
     problems = []
     if lock.get("schema_version") != 1:
         problems.append("schema_version must be 1")
+    seen_ids, seen_assets = set(), set()
     for comp in lock.get("components", []):
+        cid = comp.get("id")
+        if not cid or cid in seen_ids:
+            problems.append(f"duplicate/missing component id: {cid!r}")
+        seen_ids.add(cid)
         for asset in comp.get("assets", []):
-            tag = f"{comp.get('id')} {asset.get('platform')}/{asset.get('arch')}"
+            tag = f"{cid} {asset.get('platform')}/{asset.get('arch')}"
+            if tag in seen_assets:
+                problems.append(f"{tag}: duplicate asset")
+            seen_assets.add(tag)
+            cap = asset.get("max_download_bytes", 256 << 20)
+            if not isinstance(cap, int) or not 0 < cap <= MAX_DOWNLOAD_BYTES:
+                problems.append(f"{tag}: max_download_bytes out of range")
             if asset.get("status") == "pinned":
                 if not is_sha256(asset.get("sha256", "")):
                     problems.append(f"{tag}: pinned but sha256 missing/invalid")
                 if not asset.get("url", "").startswith("https://"):
                     problems.append(f"{tag}: pinned but url is not https")
+                if not asset.get("extract"):
+                    problems.append(f"{tag}: pinned but extract map empty")
                 for extra in asset.get("extra_assets", []):
                     if not is_sha256(extra.get("sha256", "")):
                         problems.append(f"{tag}: extra asset pinned but sha256 missing")
+                    if not extra.get("url", "").startswith("https://"):
+                        problems.append(f"{tag}: extra asset url is not https")
+                    if not extra.get("extract"):
+                        problems.append(f"{tag}: extra asset extract map empty")
             elif asset.get("status") == "pending-pin":
                 pass  # allowed in lockfile, refused at fetch time
             else:
@@ -69,30 +104,52 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirect downgrades away from https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise SystemExit(f"refusing non-https redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HTTPSRedirectHandler)
+
+
 def download(url, dest, max_bytes):
     if not url.startswith("https://"):
         raise SystemExit(f"refusing non-https URL: {url}")
+    if not 0 < max_bytes <= MAX_DOWNLOAD_BYTES:
+        raise SystemExit(f"download cap out of range: {max_bytes}")
     req = urllib.request.Request(url, headers={"User-Agent": "wcd-fetch-components"})
     part = dest + ".part"
     total = 0
-    with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                out.close()
-                os.remove(part)
+    try:
+        with _OPENER.open(req, timeout=120) as resp, open(part, "wb") as out:
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
                 raise SystemExit(f"download exceeds cap {max_bytes}: {url}")
-            out.write(chunk)
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:  # actual bytes, header may lie
+                    raise SystemExit(f"download exceeds cap {max_bytes}: {url}")
+                out.write(chunk)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
     os.replace(part, dest)
     return total
 
 
 def fetch_archive(url, want_sha, max_bytes, cache_dir):
     """Return a local path to the verified archive (cache or download)."""
-    name = url.rsplit("/", 1)[-1] or "archive"
+    name = os.path.basename(url.rsplit("/", 1)[-1].split("?")[0]) or "archive"
+    if name in (".", ".."):
+        name = "archive"
     cached = os.path.join(cache_dir, f"{want_sha[:16]}-{name}")
     if os.path.exists(cached) and sha256_file(cached) == want_sha:
         print(f"  cache hit {name}")
@@ -112,31 +169,63 @@ def fetch_archive(url, want_sha, max_bytes, cache_dir):
 
 
 def extract_allowlist(archive, staging, extract):
-    """Extract only listed members; reject traversal/symlinks/oversize."""
+    """Extract only listed members; reject traversal/symlinks/oversize.
+
+    Sizes are counted from the actual streamed bytes: the ZIP header's
+    file_size is attacker-controlled and never trusted for the limits
+    (per-file cap + total cap + entry-count cap). Partial files are
+    removed on any failure.
+    """
+    staging_abs = os.path.normpath(os.path.abspath(staging))
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
         if len(infos) > MAX_ENTRIES:
             raise SystemExit("archive has too many entries")
-        by_name = {i.filename: i for i in infos}
+        by_name = {}
+        for i in infos:
+            if i.filename in extract and i.filename in by_name:
+                raise SystemExit(f"archive has duplicate member: {i.filename}")
+            by_name.setdefault(i.filename, i)
         total = 0
+        seen_dest = set()
         for member, dest_rel in extract.items():
             info = by_name.get(member)
             if info is None:
                 raise SystemExit(f"archive missing required member: {member}")
-            if info.external_attr >> 16 & 0o170000 == 0o120000:
+            ftype = info.external_attr >> 16 & 0o170000
+            if ftype == 0o120000:
                 raise SystemExit(f"archive member is a symlink: {member}")
-            total += info.file_size
-            if total > MAX_EXTRACT_BYTES:
-                raise SystemExit("extracted size exceeds cap")
-            dest = os.path.normpath(os.path.join(staging, dest_rel))
-            if not dest.startswith(os.path.normpath(staging) + os.sep):
+            if ftype not in (0, 0o100000):  # regular file (or unset) only
+                raise SystemExit(f"archive member is not a regular file: {member}")
+            if dest_rel in seen_dest:
+                raise SystemExit(f"extract destination duplicated: {dest_rel}")
+            seen_dest.add(dest_rel)
+            dest = os.path.normpath(os.path.join(staging_abs, dest_rel))
+            if not dest.startswith(staging_abs + os.sep):
                 raise SystemExit(f"extract path escapes staging: {dest_rel}")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with zf.open(info) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
-            os.chmod(dest, 0o755)
+            budget = min(MAX_EXTRACT_FILE_BYTES, MAX_EXTRACT_BYTES - total)
+            written = 0
+            try:
+                with zf.open(info) as src, open(dest, "wb") as out:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > budget:
+                            raise SystemExit(
+                                f"extracted size exceeds cap "
+                                f"(per-file {MAX_EXTRACT_FILE_BYTES} / "
+                                f"total {MAX_EXTRACT_BYTES}): {member}")
+                        out.write(chunk)
+            except BaseException:
+                if os.path.exists(dest):
+                    os.remove(dest)
+                raise
+            total += written
+            os.chmod(dest, extract_perm(dest_rel, info.external_attr >> 16))
             print(f"  extracted {dest_rel}")
-
 
 def fetch_component(comp, platform, arch, staging, cache_dir):
     asset = next((a for a in comp["assets"]
@@ -190,6 +279,9 @@ def main():
     if not (args.platform and args.arch and args.staging):
         ap.error("--platform, --arch and --staging are required for fetching")
     wanted = args.component or ["ffmpeg"]
+    unknown = set(wanted) - {c["id"] for c in lock["components"]}
+    if unknown:
+        raise SystemExit(f"unknown component(s): {sorted(unknown)}")
     os.makedirs(args.staging, exist_ok=True)
     provenance = []
     for comp in lock["components"]:

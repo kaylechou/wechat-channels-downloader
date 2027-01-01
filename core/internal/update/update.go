@@ -14,9 +14,11 @@ import (
 	"time"
 )
 
-// httpClient bounds the whole check so a hung network cannot wedge the UI
-// request forever; callers may additionally pass a deadline context.
-var httpClient = &http.Client{Timeout: 20 * time.Second}
+// The release check uses the same safe client as component downloads
+// (SafeDialContext, Proxy nil, https-only redirects, hard timeout) so a
+// hung or hostile network cannot wedge or reroute the UI request;
+// callers may additionally pass a deadline context. Built per call so
+// the test transport override is honoured.
 
 // ValidOwnerRepo reports whether s is exactly "owner/repo" with GitHub-legal
 // characters. Anything else (path traversal, query smuggling, full URLs) is
@@ -66,7 +68,7 @@ func CheckGitHubChannel(ctx context.Context, ownerRepo string, includePrerelease
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := httpClient.Do(req)
+	resp, err := newSafeClient(20 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +99,16 @@ func CheckGitHubChannel(ctx context.Context, ownerRepo string, includePrerelease
 		if r.Draft || (r.Prerelease && !includePrerelease) {
 			continue
 		}
-		rel := &Release{Tag: r.TagName, Name: r.Name, Notes: r.Body, HTMLURL: r.HTMLURL, Assets: map[string]string{}}
+		rel := &Release{Tag: r.TagName, Name: r.Name, Notes: r.Body, Assets: map[string]string{}}
+		if validateHTTPSURL(r.HTMLURL) == nil {
+			rel.HTMLURL = r.HTMLURL
+		}
 		for _, a := range r.Assets {
-			rel.Assets[a.Name] = a.URL
+			// Only https public asset URLs are ever handed to the
+			// downloader/UI; anything else from the API is dropped.
+			if a.Name != "" && validateHTTPSURL(a.URL) == nil {
+				rel.Assets[a.Name] = a.URL
+			}
 		}
 		if best == nil || Compare(rel.Tag, best.Tag) > 0 {
 			best = rel
@@ -139,9 +148,7 @@ func normalize(v string) (parts []int, pre string) {
 		v = v[:i]
 	}
 	for _, p := range strings.Split(v, ".") {
-		n := 0
-		fmt.Sscanf(p, "%d", &n)
-		parts = append(parts, n)
+		parts = append(parts, parseVersionSegment(p))
 	}
 	return
 }
@@ -218,6 +225,23 @@ func comparePreSegment(a, b string) int {
 	return 0
 }
 
+// parseVersionSegment parses a leading numeric run, clamped so a huge
+// segment from a hostile tag cannot overflow and wrap to a small value.
+func parseVersionSegment(p string) int {
+	const clamp = 1 << 30
+	n := 0
+	for _, c := range p {
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+		if n > clamp {
+			return clamp
+		}
+	}
+	return n
+}
+
 func parseUint(s string) (uint64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty")
@@ -226,6 +250,9 @@ func parseUint(s string) (uint64, error) {
 	for _, c := range s {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("not numeric")
+		}
+		if n > (1<<64-1-9)/10 { // clamp instead of wrapping
+			return 1<<64 - 1, nil
 		}
 		n = n*10 + uint64(c-'0')
 	}
