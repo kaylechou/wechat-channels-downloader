@@ -274,7 +274,7 @@ jobs:
           if (-not $setup) { throw 'installer artifact missing' }
           $p = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "silent install exit $($p.ExitCode)" }
-          $inst = Join-Path $env:LOCALAPPDATA 'Programs\WCD'
+          $inst = Join-Path $env:LOCALAPPDATA 'Programs\WeChatChannelsDownloader'
           foreach ($rel in 'WeChatChannelsDownloader.exe','wcd.exe',
               'ffmpeg\ffmpeg.exe','ffmpeg\LICENSE','LICENSE','NOTICE',
               'THIRD_PARTY_NOTICES.md','rules\channels-rules.json',
@@ -349,10 +349,12 @@ jobs:
     # macOS counterpart. Uses the real arm64 bundle (pinned FFmpeg
     # included): verifies payload (ffmpeg/ffprobe/LICENSE, arch),
     # install -> cleanup -> remove mechanics and proxy/trust
-    # restoration. NOT yet run on a real machine; keychain
-    # trust-add prompting and networksetup service naming on the
-    # runner image are the known unknowns. First dispatch run is
-    # the verification.
+    # restoration. NOT yet run on a real machine. Headless CI cannot
+    # answer the add-trusted-cert authorization prompt (it hangs;
+    # run 53165312418), so the CA is planted with `security import`
+    # into a dedicated unlocked keychain made the user default --
+    # fingerprint present, cleanup must delete it by fingerprint.
+    # The trustRoot setting itself is real-machine verification.
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: macos-qt
     runs-on: macos-latest
@@ -407,11 +409,15 @@ jobs:
           FP="$(openssl x509 -in "$CA_CRT" -noout -fingerprint -sha1 | \
             cut -d= -f2 | tr -d ':')"
           echo "CA_FINGERPRINT=$FP" >> "$GITHUB_ENV"
-          security add-trusted-cert -r trustRoot \
-            -k "$HOME/Library/Keychains/login.keychain-db" "$CA_CRT"
-          security find-certificate -a -Z \
-            "$HOME/Library/Keychains/login.keychain-db" | grep -qi "$FP" \
-            || { echo 'CA fingerprint not in login keychain after add'; exit 1; }
+          KC="$HOME/Library/Keychains/wcd-ci.keychain-db"
+          echo "CI_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          security create-keychain -p wcd-ci "$KC"
+          security unlock-keychain -p wcd-ci "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security default-keychain -d user -s "$KC"
+          security import "$CA_CRT" -k "$KC"
+          security find-certificate -a -Z "$KC" | grep -qi "$FP" \
+            || { echo 'CA fingerprint not in CI keychain after import'; exit 1; }
           # Backup in core's mac detailed format, mirroring the
           # snapshot taken above (runner default: proxies disabled).
           python3 - "$SVC" <<'PYEOF'
@@ -479,12 +485,12 @@ jobs:
                       (kind, before, after)
           print("proxy restored to snapshot")
           PYEOF
-          if security find-certificate -a -Z \
-              "$HOME/Library/Keychains/login.keychain-db" | \
+          if security find-certificate -a -Z "$CI_KEYCHAIN" | \
               grep -qi "$CA_FINGERPRINT"; then
             echo "CA fingerprint $CA_FINGERPRINT still in keychain"
             exit 1
           fi
+          security delete-keychain "$CI_KEYCHAIN" || true
           rm -rf "$APP"
           [ ! -e "$APP" ] || { echo '.app still present'; exit 1; }
           echo 'macos install/cleanup/remove smoke OK (arm64 real bundle)'

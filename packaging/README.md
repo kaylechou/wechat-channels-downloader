@@ -29,7 +29,7 @@ packaging 口径、改 app/CMake 对齐，触点最少。）
 ```
 
 产物：`dist/WCD-Setup-<版本>.exe`（NSIS，**per-user 安装**到
-`%LOCALAPPDATA%\Programs\WCD`，`RequestExecutionLevel user`，不用
+`%LOCALAPPDATA%\Programs\WeChatChannelsDownloader`，`RequestExecutionLevel user`，不用
 管理员、不进 Program Files——应用改的系统代理/信任库本就是当前用户
 级）与 `dist/WCD-portable-<版本>.zip`（便携版，数据在同目录 `data/`，
 `portable.txt` 标记）。未签名，SmartScreen 可能拦截，属已知口径。
