@@ -103,7 +103,9 @@ if (-not $SkipQt -and -not $PortableOnly) {
         }
     }
     if (-not $makensisExe) { throw "makensis not found (install NSIS 3)" }
-    & $makensisExe "/DSTAGE=$Stage" "/DVERSION=$Version" `
+    # /INPUTCHARSET UTF8 + BOM in wcd.nsi: without them makensis on a
+    # non-Chinese runner parses Chinese literals as ANSI -> mojibake.
+    & $makensisExe /INPUTCHARSET UTF8 "/DSTAGE=$Stage" "/DVERSION=$Version" `
         "/DOUTFILE=$Dist\WCD-Setup-$Version.exe" "$PSScriptRoot\wcd.nsi"
     if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
 }

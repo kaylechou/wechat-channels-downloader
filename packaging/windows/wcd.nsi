@@ -1,4 +1,8 @@
-; 微信视频号下载助手 (WCD) NSIS installer — per-user, no admin.
+﻿; 微信视频号下载助手 (WCD) NSIS installer — per-user, no admin.
+; ENCODING: this file MUST stay UTF-8 with BOM and be compiled with
+; /INPUTCHARSET UTF8 (build-windows.ps1 does). Without both, makensis
+; on a non-Chinese Windows reads the Chinese literals as ANSI and the
+; installer shows mojibake (0.1.0 bug, user screenshot 2027-01-01).
 ;
 ; Canonical staging layout (produced by build-windows.ps1, checked by
 ; tools/verify_staging.py). File names must match exactly:

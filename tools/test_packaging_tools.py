@@ -185,6 +185,16 @@ def main():
         assert "WCD-core-portable/portable.txt" not in names
         assert "不是完整应用" in readme and "不含 FFmpeg" in readme
 
+    # Installer mojibake regression (0.1.0, user screenshot): wcd.nsi
+    # Chinese literals need UTF-8 BOM in the script AND makensis
+    # /INPUTCHARSET UTF8, else a non-Chinese runner parses them as ANSI.
+    nsi = open(os.path.join(ROOT, "packaging", "windows", "wcd.nsi"), "rb").read()
+    assert nsi.startswith(b"\xef\xbb\xbf"), "wcd.nsi must keep its UTF-8 BOM"
+    assert "微信视频号下载助手" in nsi.decode("utf-8-sig")
+    ps1 = open(os.path.join(ROOT, "packaging", "windows",
+                            "build-windows.ps1"), encoding="ascii").read()
+    assert "/INPUTCHARSET UTF8" in ps1, "makensis must get /INPUTCHARSET UTF8"
+
     print("packaging tools self-tests OK")
     return 0
 
