@@ -1,6 +1,10 @@
 # Changelog
 
 ## 未发布
+- [ci] 推送后 CI Windows 剩余 2 失败修复（2027-01-01）：保存目录
+  敏感判定补盘符根下 Unix 系统树（C:\etc 等，$HOME/../../etc
+  不再放行）；资产名解析在所有 OS 拒绝以 / 开头的绝对路径
+  （Windows 上 /etc/passwd 此前不被 IsAbs 识别）。待 CI 重跑确认。
 - [ci/合规] 第二份 docx 架构建议整合 C 路（2027-01-01，CI/供应链/
   合规文档）：ci.yml/release.yml 顶层权限收敛为 contents: read，
   release 拆为只读构建 job + 独立 release job（唯一 contents:

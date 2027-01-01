@@ -56,7 +56,7 @@ func (s *DirAssetStore) Resolve(name string) (string, error) {
 	}
 	// Reject Windows separators/drive forms on every OS: a name that
 	// is inert on Linux must not become a traversal on Windows.
-	if strings.Contains(name, `\`) || filepath.IsAbs(name) || filepath.VolumeName(name) != "" ||
+	if strings.Contains(name, `\`) || strings.HasPrefix(name, "/") || filepath.IsAbs(name) || filepath.VolumeName(name) != "" ||
 		(len(name) >= 2 && name[1] == ':' && (name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z')) {
 		return "", fmt.Errorf("资产名必须是相对路径: %q", name)
 	}

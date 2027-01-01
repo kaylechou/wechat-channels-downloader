@@ -1289,6 +1289,9 @@ func isSensitiveSaveDir(dir string) bool {
 		for _, pre := range []string{
 			"windows", "program files", "program files (x86)",
 			"programdata", "system volume information", "recovery", "$recycle.bin",
+			// Unix system trees at a drive root (C:\etc from $HOME/../../etc)
+			// are equally sensitive; reject on every OS for consistency.
+			"etc", "usr", "bin", "sbin", "boot", "proc", "sys", "dev", "root", "system",
 		} {
 			if rest == pre || strings.HasPrefix(rest, pre+"/") {
 				return true
