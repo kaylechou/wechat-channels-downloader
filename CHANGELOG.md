@@ -5,13 +5,17 @@
   先发、自行真机验证）；下载说明 txt 发 TG（只 push 一份）。
   真机微信双路径捕获、安装/卸载还原仍待用户实测；Mac 版未出。
 
-## 未发布
+## 0.1.1（2027-01-01 发布）
 - [packaging] 安装程序中文乱码修复（2027-01-01，用户真机截图）：
   wcd.nsi 为无 BOM 的 UTF-8 且 makensis 未加 /INPUTCHARSET UTF8，
   英文 runner 按 ANSI 解析中文字面量致安装页乱码（MUI 语言包
   文案正常、脚本内文案乱码）。现 wcd.nsi 加 UTF-8 BOM、
   build-windows.ps1 加 /INPUTCHARSET UTF8 双层修复，
-  test_packaging_tools.py 加回归守卫。待重新打包真机复验。
+  test_packaging_tools.py 加回归守卫。已重新打包发布 v0.1.1
+  （CI/release 全绿，安装包内 UTF-16 中文名实查正确），
+  下载说明 txt 发 TG 只 push 一份；安装页真机复验待用户。
+
+## 未发布
 - [packaging] 名字/图标/路径随包（2027-01-01，用户定名）：软件名
   定为「微信视频号下载助手（WeChat Channels Downloader）」，图标
   定版（微信绿双气泡+播放三角+金色下载徽章）入 app/assets，
