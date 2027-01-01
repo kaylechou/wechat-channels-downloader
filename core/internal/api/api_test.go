@@ -382,8 +382,35 @@ func TestConcurrentSaveDirsNoRace(t *testing.T) {
 	}
 	wg.Wait()
 	_, out := doReq(t, h, "GET", "/api/tasks", "")
-	if got := len(out["items"].([]any)); got != 8 {
+	items := out["items"].([]any)
+	if got := len(items); got != 8 {
 		t.Fatalf("want 8 tasks across managers, got %d", got)
+	}
+	// Downloads run async against a real CDN host; cancel them and
+	// wait for terminal states so no goroutine is still writing into
+	// the TempDirs when the test cleanup removes them (flaky
+	// "directory not empty" on macOS CI).
+	for _, it := range items {
+		id := it.(map[string]any)["id"].(string)
+		doReq(t, h, "POST", "/api/tasks/"+id+"/cancel", "")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, out = doReq(t, h, "GET", "/api/tasks", "")
+		terminal := 0
+		for _, it := range out["items"].([]any) {
+			switch it.(map[string]any)["status"] {
+			case "done", "failed", "cancelled":
+				terminal++
+			}
+		}
+		if terminal == 8 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tasks not terminal after cancel: %v", out["items"])
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

@@ -61,19 +61,17 @@ fi
 BUILD="$DIST/qt-build-macos-$ARCH"
 # Xcode 26 SDK removed the AGL framework; Qt 6.8's WrapOpenGL config
 # still links "-framework AGL", so linking fails with
-# "ld: framework 'AGL' not found" (CI run 53161939310). When the
-# active SDK has no AGL, drop that one link flag from the Qt config
-# (the app uses no AGL symbols; QtGui's own runtime dependency is
-# resolved by dyld from the OS, not by this link flag).
-if [ -n "${QTDIR:-}" ]; then
-  WRAP_GL="$QTDIR/lib/cmake/Qt6Gui/WrapOpenGLConfig.cmake"
-  SDKROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
-  if [ -f "$WRAP_GL" ] && grep -q "framework AGL" "$WRAP_GL" && \
-     [ -n "$SDKROOT" ] && \
-     [ ! -d "$SDKROOT/System/Library/Frameworks/AGL.framework" ]; then
-    echo "SDK has no AGL framework: dropping -framework AGL from $WRAP_GL"
-    sed -i '' 's/-framework AGL//g' "$WRAP_GL"
-  fi
+# "ld: framework 'AGL' not found" (CI runs 53161939310/53164651250).
+# The app uses no AGL symbols, so strip that one link flag from every
+# Qt cmake config that carries it (harmless on older SDKs too).
+# app/CMakeLists.txt additionally filters AGL out of the imported
+# WrapOpenGL/Qt6::Gui interface, in case CMake's FindOpenGL adds it.
+if [ -n "${QTDIR:-}" ] && [ -d "$QTDIR/lib/cmake" ]; then
+  grep -rl "framework AGL" "$QTDIR/lib/cmake" --include="*.cmake" 2>/dev/null |
+  while IFS= read -r f; do
+    echo "dropping -framework AGL from $f"
+    sed -i '' 's/-framework AGL//g' "$f"
+  done || true
 fi
 cmake -S "$ROOT/app" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \

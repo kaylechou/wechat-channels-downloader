@@ -36,6 +36,24 @@ set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
+if(APPLE)
+    # Xcode 26 SDK removed AGL; Qt 6.8 WrapOpenGL / CMake FindOpenGL
+    # may still add "-framework AGL" to the link interface and the
+    # link then fails ("ld: framework 'AGL' not found"). This app
+    # uses no AGL symbols: filter it out of the imported interfaces.
+    foreach(_wcd_target WrapOpenGL::WrapOpenGL Qt6::Gui)
+        if(TARGET ${_wcd_target})
+            get_target_property(_wcd_libs ${_wcd_target}
+                INTERFACE_LINK_LIBRARIES)
+            if(_wcd_libs)
+                list(FILTER _wcd_libs EXCLUDE REGEX "AGL")
+                set_target_properties(${_wcd_target} PROPERTIES
+                    INTERFACE_LINK_LIBRARIES "${_wcd_libs}")
+            endif()
+        endif()
+    endforeach()
+endif()
+
 # WIN32 / MACOSX_BUNDLE：Windows 下不弹控制台黑窗，macOS 下生成 .app 包；
 # 其它平台这两个关键字被忽略。
 # 按职责拆分（原单文件 main.cpp 约 1676 行）：核心进程 / 网络 /
