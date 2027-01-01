@@ -1113,7 +1113,7 @@ func (s *Server) taskViews() []taskView {
 			v := taskView{
 				ID: id, Title: t.Title, Mode: string(t.Mode), Status: t.Status,
 				Progress: t.Progress, Error: t.Error, CreatedAt: t.CreatedAt,
-				SaveDir: entry.mgr.ResolvedDirs().Video,
+				SaveDir:  entry.mgr.ResolvedDirs().Video,
 				VideoDir: entry.mgr.ResolvedDirs().Video,
 				AudioDir: entry.mgr.ResolvedDirs().Audio,
 				ImageDir: entry.mgr.ResolvedDirs().Image,
