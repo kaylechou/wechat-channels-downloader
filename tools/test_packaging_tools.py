@@ -210,6 +210,12 @@ def main():
     ps1 = open(os.path.join(ROOT, "packaging", "windows",
                             "build-windows.ps1"), encoding="ascii").read()
     assert "/INPUTCHARSET UTF8" in ps1, "makensis must get /INPUTCHARSET UTF8"
+    # VIProductVersion is numeric-only: prerelease versions (0.0.0-ci)
+    # must reach NSIS as VERSION_NUMERIC or makensis aborts.
+    assert "VERSION_NUMERIC" in ps1
+    assert 'VIProductVersion "${VERSION_NUMERIC}.0"' in \
+        open(os.path.join(ROOT, "packaging", "windows", "wcd.nsi"),
+             encoding="utf-8-sig").read()
 
     # Dialog white-on-white regression (user device): the glass QSS is
     # set on MainWindow and cascades into parented QMessageBox/
@@ -329,6 +335,7 @@ def main():
     assert "CMAKE_OSX_DEPLOYMENT_TARGET=12.0" in sh
     assert "MACOSX_DEPLOYMENT_TARGET=12.0" in sh
     assert "lipo -archs" in sh and "arch mismatch" in sh
+    assert "framework AGL" in sh, "Xcode 26 AGL workaround must stay"
     assert "pending-pin" not in sh, "stale pending-pin comment in build script"
     verify = read("tools/verify_staging.py")
     assert '"ffmpeg/ffmpeg", "ffmpeg/ffprobe", "ffmpeg/LICENSE"' in verify

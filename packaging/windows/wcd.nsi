@@ -30,6 +30,9 @@ Unicode True
 !ifndef VERSION
   !error "VERSION not defined: makensis /DSTAGE=<staging dir> /DVERSION=<x.y.z> wcd.nsi (no silent stale default)"
 !endif
+!ifndef VERSION_NUMERIC
+  !error "VERSION_NUMERIC not defined: numeric x.y.z for VIProductVersion (build-windows.ps1 derives it)"
+!endif
 !ifndef OUTFILE
   !define OUTFILE "WCD-Setup-${VERSION}.exe"
 !endif
@@ -40,7 +43,7 @@ InstallDir "$LOCALAPPDATA\Programs\WeChatChannelsDownloader"
 InstallDirRegKey HKCU "Software\WCD" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${VERSION_NUMERIC}.0"
 VIAddVersionKey "ProductName" "微信视频号下载助手"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "JK SPACE"

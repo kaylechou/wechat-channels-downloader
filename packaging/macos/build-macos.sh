@@ -59,6 +59,22 @@ fi
 # 2) Qt UI -> .app (CMake MACOSX_BUNDLE), then macdeployqt embeds the
 #    Qt frameworks + platform plugin inside the bundle.
 BUILD="$DIST/qt-build-macos-$ARCH"
+# Xcode 26 SDK removed the AGL framework; Qt 6.8's WrapOpenGL config
+# still links "-framework AGL", so linking fails with
+# "ld: framework 'AGL' not found" (CI run 53161939310). When the
+# active SDK has no AGL, drop that one link flag from the Qt config
+# (the app uses no AGL symbols; QtGui's own runtime dependency is
+# resolved by dyld from the OS, not by this link flag).
+if [ -n "${QTDIR:-}" ]; then
+  WRAP_GL="$QTDIR/lib/cmake/Qt6Gui/WrapOpenGLConfig.cmake"
+  SDKROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -f "$WRAP_GL" ] && grep -q "framework AGL" "$WRAP_GL" && \
+     [ -n "$SDKROOT" ] && \
+     [ ! -d "$SDKROOT/System/Library/Frameworks/AGL.framework" ]; then
+    echo "SDK has no AGL framework: dropping -framework AGL from $WRAP_GL"
+    sed -i '' 's/-framework AGL//g' "$WRAP_GL"
+  fi
+fi
 cmake -S "$ROOT/app" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
   -DWCD_VERSION="$VERSION" \
