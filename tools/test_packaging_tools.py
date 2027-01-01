@@ -353,6 +353,11 @@ def main():
     assert "wcd-macos-package-arm64" in ci_yml
     assert "ffmpeg/LICENSE" in ci_yml
 
+    nsi = read("packaging/windows/wcd.nsi")
+    for line in nsi.splitlines():
+        if "MessageBox" in line and not line.strip().startswith(";"):
+            assert "/SD " in line, \
+                f"MessageBox without /SD hangs silent uninstall: {line.strip()}"
     print("packaging tools self-tests OK")
     return 0
 
