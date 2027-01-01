@@ -105,7 +105,7 @@ jobs:
           ls -la dist
           cd dist && sha256sum -c SHA256SUMS.txt
       - name: Draft release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           draft: true
           tag_name: v${{ needs.windows.outputs.version }}
