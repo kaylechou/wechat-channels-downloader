@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,9 @@ type Report struct {
 	// CAExists only says the local CA files exist. CertTrusted is separate:
 	// nil = trust could not be determined on this OS, never report it as
 	// trusted. CertTrustKnown mirrors (CertTrusted != nil) for simple UIs.
-	CAExists       bool       `json:"ca_exists"`
+	CAExists bool `json:"ca_exists"`
+	// CAExpired means the local CA is not currently valid (past
+	// NotAfter or before NotBefore); either way it must not show green.
 	CAExpired      bool       `json:"ca_expired"`
 	CAExpiresAt    *time.Time `json:"ca_expires_at,omitempty"`
 	CertTrusted    *bool      `json:"cert_trusted,omitempty"`
@@ -73,35 +76,54 @@ func Run(caDir string, ff *ffmpeg.Tool) Report {
 		r.WeChatVersion = wechatVersion(r.WeChatPath)
 	}
 	r.EngineConfig = repair.FindEngineConfig()
+	var hfErr error
 	if r.EngineConfig != "" {
 		if v, err := repair.CurrentValue(r.EngineConfig); err == nil {
 			r.HandleFinder = v
+		} else {
+			hfErr = err
 		}
 	}
-	switch {
-	case r.HandleFinder != nil && !*r.HandleFinder:
-		r.RenderPath = "web"
-		r.RenderHint = "兼容模式（handleFinder=false，网页路径）"
-	case r.HandleFinder != nil && *r.HandleFinder:
-		r.RenderPath = "liteapp"
-		r.RenderHint = "LiteApp 路径（handleFinder=true），捕获不到时可切换兼容模式"
-	default:
-		r.RenderHint = "未知（未找到 engineConfig 或字段未设置），以实际捕获结果为准"
-	}
+	r.RenderPath, r.RenderHint = classifyRenderPath(r.EngineConfig, r.HandleFinder, hfErr)
 	caPath := filepath.Join(caDir, "ca.crt")
-	if b, err := os.ReadFile(caPath); err == nil {
+	// ca_exists is existence of ca.crt (same definition the API layer's
+	// state snapshot uses), not readability: a present-but-unreadable
+	// or corrupt cert must not report "未生成/未信任" (false negative),
+	// it reports exists + trust unknown + a warning.
+	if _, err := os.Stat(caPath); err == nil {
 		r.CAExists = true
-		if block, _ := pem.Decode(b); block != nil {
-			if c, err := x509.ParseCertificate(block.Bytes); err == nil {
-				exp := c.NotAfter
-				r.CAExpiresAt = &exp
-				r.CAExpired = time.Now().After(exp)
-				constrained := len(c.PermittedDNSDomains) > 0
-				r.CANameConstrained = &constrained
-				if !constrained {
-					r.CAWarning = "本地 CA 为旧版根证书（无域名约束，可继续使用）；如需受限根证书，请手动卸载信任后重新生成（wcd ca uninstall，再开始捕获重新安装），应用不会自动删除你的信任"
+		parsed := false
+		if b, err := os.ReadFile(caPath); err == nil {
+			if block, _ := pem.Decode(b); block != nil {
+				if c, err := x509.ParseCertificate(block.Bytes); err == nil {
+					parsed = true
+					exp := c.NotAfter
+					r.CAExpiresAt = &exp
+					now := time.Now()
+					// CAExpired means "not currently valid": expired
+					// or not yet valid (clock skew) both make the
+					// cert unusable, neither may show green.
+					r.CAExpired = now.After(exp) || now.Before(c.NotBefore)
+					if now.Before(c.NotBefore) {
+						r.CAWarning = appendWarning(r.CAWarning,
+							"本地 CA 尚未生效（请核对系统时间）")
+					}
+					constrained := len(c.PermittedDNSDomains) > 0
+					r.CANameConstrained = &constrained
+					if !constrained {
+						r.CAWarning = appendWarning(r.CAWarning,
+							"本地 CA 为旧版根证书（无域名约束，可继续使用）；如需受限根证书，请手动卸载信任后重新生成（wcd ca uninstall，再开始捕获重新安装），应用不会自动删除你的信任")
+					}
 				}
 			}
+		}
+		if !parsed {
+			r.CAWarning = appendWarning(r.CAWarning,
+				"本地 ca.crt 存在但无法解析，证书不可用、信任状态未知；请重新生成 CA")
+		}
+		if _, err := os.Stat(filepath.Join(caDir, "ca.key")); err != nil {
+			r.CAWarning = appendWarning(r.CAWarning,
+				"本地 CA 不完整：ca.crt 存在但 ca.key 缺失，无法签发证书；请重新生成 CA")
 		}
 		r.CertTrusted, r.CertTrustCheck = checkTrust(caDir)
 		r.CertTrustKnown = r.CertTrusted != nil
@@ -120,6 +142,38 @@ func Run(caDir string, ff *ffmpeg.Tool) Report {
 		cancel()
 	}
 	return r
+}
+
+func appendWarning(existing, add string) string {
+	if existing == "" {
+		return add
+	}
+	return existing + "；" + add
+}
+
+// classifyRenderPath maps engineConfig state to render_path/render_hint.
+// Honesty rule: only an explicit handleFinder value determines the
+// path. handleFinder unset is NOT proof of LiteApp — the docs only
+// establish that setting it false forces the web path and that the
+// LiteApp rollout is server-side grayscale per account/machine, so an
+// unset field can still render via web. Unset/unreadable/not-found all
+// stay "unknown" (grey) with an actionable hint; the path to green is
+// switching to compatibility mode (handleFinder=false, UI menu),
+// restarting WeChat, and re-detecting — never a guessed green.
+func classifyRenderPath(engineConfig string, handleFinder *bool, readErr error) (string, string) {
+	switch {
+	case handleFinder != nil && !*handleFinder:
+		return "web", "兼容模式（handleFinder=false，网页路径）"
+	case handleFinder != nil && *handleFinder:
+		return "liteapp", "LiteApp 路径（handleFinder=true，可能捕获不到）；可在菜单切换兼容模式（handleFinder=false），重启微信后重新检测"
+	case readErr != nil:
+		return "unknown", "已找到 engineConfig.json 但读取失败（" + readErr.Error() +
+			"），渲染路径未知；开始捕获后以实际捕获为准，捕获不到可在菜单切换兼容模式（handleFinder=false）后重启微信再检测"
+	case engineConfig != "":
+		return "unknown", "已找到 engineConfig.json 但 handleFinder 未设置（微信默认行为，是否 LiteApp 由服务端灰度决定、无法仅凭配置确定）；开始捕获后以实际捕获为准，捕获不到可在菜单切换兼容模式（handleFinder=false）后重启微信再检测"
+	default:
+		return "unknown", "未找到 engineConfig.json（已搜索 AppData 与 Documents 下的微信数据目录），渲染路径未知；请先启动微信登录并打开一次视频号再检测，开始捕获后以实际捕获为准"
+	}
 }
 
 // runCmd is a var so tests can feed canned trust-store output. Canned
@@ -148,11 +202,17 @@ func checkTrust(caDir string) (*bool, string) {
 	switch goos {
 	case "windows":
 		_, err := runCmd(ctx, "certutil", "-user", "-store", "Root", tp)
-		v := err == nil
-		if v {
+		if err == nil {
+			v := true
 			return &v, "certutil 当前用户 Root 存储中存在该指纹证书（已信任）"
 		}
-		return &v, "certutil 当前用户 Root 存储中未找到该指纹证书（未信任）"
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			v := false
+			return &v, "certutil 当前用户 Root 存储中未找到该指纹证书（未信任）"
+		}
+		// certutil itself could not run: unknown, never guessed.
+		return nil, "certutil 执行失败，信任状态未知: " + err.Error()
 	case "darwin":
 		return checkTrustDarwin(ctx, tp)
 	default:
@@ -271,7 +331,11 @@ func trustPresentByNameFallback() (present, known bool, detail string) {
 		if err == nil {
 			return true, true, "无本地 ca.crt 可算指纹；按名称在 Root 存储中发现同名证书（可能为残留信任，需手动核对删除）"
 		}
-		return false, true, "无本地 ca.crt，且 Root 存储中无同名证书"
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return false, true, "无本地 ca.crt，且 Root 存储中无同名证书"
+		}
+		return false, false, "certutil 执行失败，无法核查残留信任: " + err.Error()
 	case "darwin":
 		_, err := runCmd(ctx, "security", "find-certificate", "-c", CACommonName)
 		if err == nil {
@@ -294,9 +358,14 @@ func TrustPresent() (present, known bool, detail string) {
 	return TrustPresentIn(filepath.Join(dir, "ca"))
 }
 
+// wechatVersion reads the client version without PowerShell. Windows:
+// pure-Go PE version-resource parse of the executable itself (the old
+// `powershell -Command "...$args[0]..." <path>` never received the
+// path — powershell.exe -Command does not populate $args — so the
+// version was always empty), falling back to the Uninstall registry
+// DisplayVersion when the resource is unreadable. macOS: Info.plist
+// short version, falling back to the build version.
 func wechatVersion(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	switch goos {
 	case "darwin":
 		// /Applications/WeChat.app/Contents/Info.plist
@@ -304,19 +373,76 @@ func wechatVersion(path string) string {
 		if err != nil {
 			return ""
 		}
-		return plistString(string(b), "CFBundleShortVersionString")
-	case "windows":
-		// FileVersion via PowerShell; path passed as argument, not interpolated
-		// into the script, to avoid quoting/injection issues.
-		out, err := runCmd(ctx, "powershell", "-NoProfile", "-NonInteractive",
-			"-Command", "(Get-Item -LiteralPath $args[0]).VersionInfo.FileVersion", path)
-		if err != nil {
-			return ""
+		if v := cleanVersion(plistString(string(b), "CFBundleShortVersionString")); v != "" {
+			return v
 		}
-		return strings.TrimSpace(string(out))
+		return cleanVersion(plistString(string(b), "CFBundleVersion"))
+	case "windows":
+		if v := peFileVersion(path); v != "" {
+			return v
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return wechatVersionFromRegistry(ctx, path)
 	default:
 		return ""
 	}
+}
+
+// wechatUninstallKeys lists Uninstall registry keys for the given
+// client names, per-user before machine, 64-bit view before WOW6432.
+func wechatUninstallKeys(names []string) []string {
+	var keys []string
+	for _, name := range names {
+		for _, hive := range []string{`HKCU\SOFTWARE`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`} {
+			keys = append(keys, hive+`\Microsoft\Windows\CurrentVersion\Uninstall\`+name)
+		}
+	}
+	return keys
+}
+
+// wechatVersionFromRegistry is the DisplayVersion fallback when the
+// executable's version resource cannot be read. Keys for the client
+// matching the executable name are tried first so a leftover entry
+// for the other client (WeChat 3.x vs Weixin 4.x) cannot supply the
+// wrong version.
+func wechatVersionFromRegistry(ctx context.Context, exePath string) string {
+	names := []string{"Weixin", "微信", "WeChat"}
+	if strings.EqualFold(windowsBase(exePath), "WeChat.exe") {
+		names = []string{"WeChat", "微信", "Weixin"}
+	}
+	for _, key := range wechatUninstallKeys(names) {
+		out, err := runCmd(ctx, "reg", "query", key)
+		if err != nil {
+			continue
+		}
+		if v := displayVersionFromRegOutput(string(out)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// displayVersionFromRegOutput extracts a plausible DisplayVersion from
+// one `reg query` Uninstall output. When DisplayName is present it
+// must actually name WeChat/微信, so an unrelated product reusing the
+// key name cannot supply a version.
+func displayVersionFromRegOutput(out string) string {
+	byName := map[string]string{}
+	for _, v := range parseRegValues(out) {
+		if _, dup := byName[v.Name]; !dup {
+			byName[v.Name] = v.Value
+		}
+	}
+	if dn, ok := byName["DisplayName"]; ok {
+		lower := strings.ToLower(dn)
+		if !strings.Contains(dn, "微信") &&
+			!strings.Contains(lower, "wechat") &&
+			!strings.Contains(lower, "weixin") {
+			return ""
+		}
+	}
+	return cleanVersion(byName["DisplayVersion"])
 }
 
 // plistString extracts <key>NAME</key><string>VALUE</string> from an XML plist.
@@ -450,11 +576,7 @@ func wechatRegistryKeys() []string {
 		`HKLM\SOFTWARE\WOW6432Node\Tencent\Weixin`,
 		`HKLM\SOFTWARE\WOW6432Node\Tencent\WeChat`,
 	)
-	for _, name := range []string{"Weixin", "WeChat", "微信"} {
-		for _, hive := range []string{`HKCU\SOFTWARE`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`} {
-			keys = append(keys, hive+`\Microsoft\Windows\CurrentVersion\Uninstall\`+name)
-		}
-	}
+	keys = append(keys, wechatUninstallKeys([]string{"Weixin", "WeChat", "微信"})...)
 	return keys
 }
 
@@ -667,10 +789,12 @@ func wechatCandidates() []string {
 					filepath.Join(pf, "Tencent", "WeChat", "WeChat.exe"))
 			}
 		}
-		if la := os.Getenv("LOCALAPPDATA"); la != "" {
-			out = append(out,
-				filepath.Join(la, "Tencent", "Weixin", "Weixin.exe"),
-				filepath.Join(la, "Tencent", "WeChat", "WeChat.exe"))
+		for _, env := range []string{"LOCALAPPDATA", "APPDATA"} {
+			if la := os.Getenv(env); la != "" {
+				out = append(out,
+					filepath.Join(la, "Tencent", "Weixin", "Weixin.exe"),
+					filepath.Join(la, "Tencent", "WeChat", "WeChat.exe"))
+			}
 		}
 	}
 	if goos != "windows" {

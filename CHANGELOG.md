@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.4（2027-01-01 发布）
+- [四绿] 微信版本灯：弃 PowerShell $args 探针（参数根本传不进去、
+  版本恒未知），改纯 Go 解析 PE 版本资源 + 注册表 DisplayVersion
+  兜底；渲染路径灯：engineConfig 搜索扩到 Weixin 4.x 数据树
+  （xwechat_files 等，限深递归取最近修改），菜单「设置→切换
+  兼容模式」一键 handleFinder=false（自动备份/可还原），重启
+  微信后网页路径变绿。证书警告时黄灯不假绿。
+- [update] 检查更新可下载并安装：多连接 Range 分片（8 连接）+
+  断点续传（跨镜像补缺失）+ GitHub SHA256SUMS 校验 + 镜像兜底
+  （Enzonic/pluwen 环境配置）；安装前还原网络、启动安装向导
+  （不静默，可选路径）。含预览版。
+- [ui] 新增菜单栏：文件/捕获/下载/设置/帮助，全部接真实功能
+  （打开三类下载文件夹、清晰度子菜单、兼容模式切换、检查
+  更新、使用说明/关于），状态与按钮同步，带快捷键。
+  真机复验待用户装 0.1.4：四灯、菜单、更新下载安装、捕获。
+
 ## 0.1.3（2027-01-01 发布）
 - [packaging] 版本号显示修复（用户真机截图：0.1.2 包安装后标题与
   核心自报 0.1.0）：核心 api.Version、Qt 界面、CMake 三处写死
@@ -40,6 +56,45 @@
   下载说明 txt 发 TG 只 push 一份；安装页真机复验待用户。
 
 ## 未发布
+- [detect/repair] 四盏状态灯不能全绿修复（2027-01-01，用户真机
+  截图：微信版本黄「已安装（版本未知）」、渲染路径灰「未知」）：
+  微信版本根源为 PowerShell `-Command "...$args[0]..." <path>`
+  的 $args 拿不到尾随参数、版本恒为空；改纯 Go 解析 PE 资源
+  VS_VERSION_INFO（FileVersion/ProductVersion/固定版本，合成 PE
+  单测 + 真实 NSIS 安装包 0.1.3/0.1.1 实解析），读不到再兜底
+  注册表 Uninstall DisplayVersion（按 exe 名排序、DisplayName
+  须为微信），mac 补 CFBundleVersion 兜底。渲染路径：
+  FindEngineConfig 扩大到 APPDATA/LOCALAPPDATA 下
+  Tencent\{WeChat,Weixin,xwechat}、Documents\{WeChat Files,
+  xwechat_files,Weixin Files}（含 OneDrive 重定向 Documents）与
+  Mac 容器，各根 ≤3 层 BFS 递归找 engineConfig.json（目录数
+  上限、跳符号链接与缓存树），多个取最近修改者；
+  handleFinder 未设置不假报 LiteApp（灰度由服务端决定，配置
+  本身定不了），保持未知但 hint 给可操作指引（实际捕获为准/
+  菜单切换兼容模式后重启再检测），读取失败与未找到分别说明。
+  顺带核假阴性：ca_exists 改按 ca.crt 存在判定（损坏/不可读
+  不再报未生成，信任未知+警告）、ca.key 缺失与 CA 未生效
+  （系统时间）加警告且不绿、certutil 无法执行时信任未知
+  而非未信任。验证：go vet 全包 + Windows/macOS 交叉 vet、
+  go test ./... 14 包全过（本机 go1.22 副本降 go.mod 版本跑，
+  CI go1.23 待真跑）；真机微信版本/渲染路径变绿待用户装新包
+  复验，切换兼容模式入口由界面菜单路做。
+- [ui] 菜单栏 + 更新下载安装（2027-01-01，用户问「为什么没有
+  菜单栏」）：主窗口加文件/捕获/下载/设置/帮助五菜单，每项接现有
+  按钮同一槽函数（打开三类下载文件夹、导出诊断、退出、开始/停止
+  捕获、一键检测、卸载证书、下载选中/仅音频、三类路径浏览、清晰度
+  子菜单、仅音频开关、切换兼容模式/还原 engineConfig、检查更新、
+  使用说明、关于），快捷键 Ctrl+Q/F5/Ctrl+U/Ctrl+D 等，启用/禁用
+  与勾选随核心就绪/捕获/忙碌统一同步；GlassStyle 补 QMenuBar 深蓝
+  样式。检查更新有新版时弹窗显示当前/最新/发布说明，可「下载并
+  安装」：进度弹窗（不确定进度+已用时）调 /api/update/download
+  （多连接+续传+sha256，10 分钟超时），校验通过后确认立即安装
+  （先停捕获并还原网络）调 /api/update/install 启动安装程序；
+  asset_name 为空时如实说明并可打开发布页手动下载；FFmpeg 有更新
+  只提示（签名门禁）。设置菜单兼容模式调 /api/repair/compat、
+  还原调 /api/repair/restore，LiteApp 时一键切网页路径。核心接口
+  由核心路贯通；本机无 Qt 未编译，待 CI windows-package 真编与
+  真机验证。
 - [packaging] 名字/图标/路径随包（2027-01-01，用户定名）：软件名
   定为「微信视频号下载助手（WeChat Channels Downloader）」，图标
   定版（微信绿双气泡+播放三角+金色下载徽章）入 app/assets，

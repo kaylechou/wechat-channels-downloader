@@ -80,6 +80,10 @@
 | POST | `/api/diag` | 导出脱敏诊断报告，返回路径与报告本体 |
 | POST | `/api/cert/uninstall` | 先还原网络，再按指纹撤信任、删 CA 文件 |
 | GET | `/api/update/check?repo=&prerelease=` | 查更新（含 beta 默认开）；失败 502 不冒充最新 |
+| POST | `/api/update/download` | 下载最新版安装包（多连接分片+断点续传+镜像兜底，GitHub SHA256SUMS 校验）；同步长耗时，返回 path/version/asset_name/size；已最新 409、无本机资产 404 |
+| POST | `/api/update/install` | `{path}` 须在更新下载目录内；先还原网络再脱离启动安装向导（不静默） |
+| POST | `/api/repair/compat` | 切换兼容模式 handleFinder=false（自动备份+校验+回滚）；重启微信生效 |
+| POST | `/api/repair/restore` | 按记录还原 engineConfig（逐字节、校验后替换） |
 | POST | `/api/shutdown` | 还原网络成功才退出；还原失败核心保持运行并报错 |
 
 捕获状态快照（start/stop/uninstall/shutdown 及 `STATE_ERROR` 响应）统一字段：

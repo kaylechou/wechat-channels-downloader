@@ -2,11 +2,20 @@ package detect
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"wcd/internal/cert"
 	"wcd/internal/ffmpeg"
@@ -89,11 +98,19 @@ func TestCheckTrustWindowsByFingerprint(t *testing.T) {
 		t.Fatalf("query must be by fingerprint, not CN: %s", joined)
 	}
 	fakeTrustStore(t, "windows", func(string, []string) ([]byte, error) {
-		return nil, errors.New("not found")
+		return nil, &exec.ExitError{} // certutil ran, cert not in store
 	})
 	trusted, _ = checkTrust(caDir)
 	if trusted == nil || *trusted {
 		t.Fatalf("windows absent must be known-untrusted: %v", trusted)
+	}
+	// certutil itself cannot run: unknown, never guessed either way.
+	fakeTrustStore(t, "windows", func(string, []string) ([]byte, error) {
+		return nil, errors.New("exec: certutil not found")
+	})
+	trusted, _ = checkTrust(caDir)
+	if trusted != nil {
+		t.Fatalf("certutil spawn failure must be unknown: %v", *trusted)
 	}
 	// No local ca.crt: fingerprint unknown -> unknown, never guessed.
 	trusted, _ = checkTrust(t.TempDir())
@@ -365,5 +382,167 @@ func TestWechatRegistryKeysCoverHives(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("registry keys missing %q", want)
 		}
+	}
+}
+
+func TestClassifyRenderPathHonest(t *testing.T) {
+	tru, fls := true, false
+	cases := []struct {
+		name string
+		cfg  string
+		hf   *bool
+		err  error
+		want string
+		hint string
+	}{
+		{"web", "x/engineConfig.json", &fls, nil, "web", "兼容模式"},
+		{"liteapp", "x/engineConfig.json", &tru, nil, "liteapp", "菜单切换兼容模式"},
+		// Unset is NOT proof of LiteApp (server-side grayscale):
+		// stays unknown with an actionable hint, never guessed.
+		{"unset", "x/engineConfig.json", nil, nil, "unknown", "handleFinder 未设置"},
+		{"unreadable", "x/engineConfig.json", nil, errors.New("不是合法 JSON"), "unknown", "读取失败"},
+		{"notfound", "", nil, nil, "unknown", "未找到 engineConfig.json"},
+	}
+	for _, c := range cases {
+		path, hint := classifyRenderPath(c.cfg, c.hf, c.err)
+		if path != c.want || !strings.Contains(hint, c.hint) {
+			t.Errorf("%s: got %q / %q", c.name, path, hint)
+		}
+		if c.want == "unknown" && !strings.Contains(hint, "实际捕获") {
+			t.Errorf("%s: unknown hint must say capture is the arbiter: %q", c.name, hint)
+		}
+	}
+}
+
+func TestWeChatVersionWindowsPEThenRegistry(t *testing.T) {
+	blob := versionInfoBlob(map[string]string{"FileVersion": "4.1.2.17"},
+		[4]uint16{}, [4]uint16{})
+	exe := writeTempExe(t, buildPE(t, blob, true))
+	// PE resource readable: registry must not be consulted, and no
+	// PowerShell version probe may run (the old $args bug).
+	calls := fakeTrustStore(t, "windows", func(name string, args []string) ([]byte, error) {
+		return nil, errors.New("must not be called: " + name)
+	})
+	if got := wechatVersion(exe); got != "4.1.2.17" {
+		t.Fatalf("PE version: got %q", got)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("PE hit must not shell out: %v", *calls)
+	}
+
+	// PE unreadable (missing file): Uninstall DisplayVersion fallback.
+	fakeTrustStore(t, "windows", func(name string, args []string) ([]byte, error) {
+		if name == "reg" && strings.Contains(args[1], `Uninstall\Weixin`) {
+			return []byte("    DisplayName    REG_SZ    微信\r\n" +
+				"    DisplayVersion    REG_SZ    4.0.9.26\r\n"), nil
+		}
+		return nil, &exec.ExitError{}
+	})
+	missing := filepath.Join(t.TempDir(), "Weixin.exe")
+	if got := wechatVersion(missing); got != "4.0.9.26" {
+		t.Fatalf("registry DisplayVersion fallback: got %q", got)
+	}
+
+	// DisplayName naming another product must not supply a version.
+	fakeTrustStore(t, "windows", func(name string, args []string) ([]byte, error) {
+		if name == "reg" {
+			return []byte("    DisplayName    REG_SZ    Some Other App\r\n" +
+				"    DisplayVersion    REG_SZ    9.9.9\r\n"), nil
+		}
+		return nil, &exec.ExitError{}
+	})
+	if got := wechatVersion(missing); got != "" {
+		t.Fatalf("foreign DisplayName must be rejected: got %q", got)
+	}
+}
+
+func TestWeChatVersionDarwinPlistFallback(t *testing.T) {
+	app := filepath.Join(t.TempDir(), "WeChat.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plist := "<plist><dict>" +
+		"<key>CFBundleVersion</key><string>4.1.2.17</string>" +
+		"</dict></plist>"
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"),
+		[]byte(plist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeTrustStore(t, "darwin", func(string, []string) ([]byte, error) {
+		return nil, errors.New("must not shell out")
+	})
+	if got := wechatVersion(app); got != "4.1.2.17" {
+		t.Fatalf("CFBundleVersion fallback: got %q", got)
+	}
+}
+
+func TestRunCAIncompleteAndCorrupt(t *testing.T) {
+	// ca.crt present but ca.key missing: exists (not "未生成"), with
+	// an explicit incompleteness warning.
+	src := filepath.Join(t.TempDir(), "ca")
+	if _, err := cert.EnsureCA(src); err != nil {
+		t.Fatal(err)
+	}
+	crt, err := os.ReadFile(filepath.Join(src, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), crt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := Run(dir, &ffmpeg.Tool{})
+	if !rep.CAExists || !strings.Contains(rep.CAWarning, "ca.key") {
+		t.Fatalf("missing key must warn, exists=true: %+v", rep)
+	}
+
+	// Corrupt ca.crt: exists, trust unknown, warning — never
+	// "未生成/未信任" false negative, never green.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "ca.crt"),
+		[]byte("not a cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "ca.key"),
+		[]byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = Run(dir2, &ffmpeg.Tool{})
+	if !rep.CAExists || rep.CertTrusted != nil ||
+		!strings.Contains(rep.CAWarning, "无法解析") {
+		t.Fatalf("corrupt crt state wrong: %+v", rep)
+	}
+}
+
+func TestRunCANotYetValidIsNotGreen(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: CACommonName},
+		NotBefore:    time.Now().Add(24 * time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		IsCA:         true,
+		KeyUsage:     x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl,
+		&key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := Run(dir, &ffmpeg.Tool{})
+	if !rep.CAExists || !rep.CAExpired ||
+		!strings.Contains(rep.CAWarning, "尚未生效") {
+		t.Fatalf("not-yet-valid CA must not be green-eligible: %+v", rep)
 	}
 }

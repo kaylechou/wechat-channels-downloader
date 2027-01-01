@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -34,28 +35,155 @@ type Record struct {
 	PatchedAt    time.Time `json:"patched_at"`
 }
 
-// FindEngineConfig searches known WeChat data locations.
-func FindEngineConfig() string {
-	home, _ := os.UserHomeDir()
-	candidates := []string{}
-	if appdata := os.Getenv("APPDATA"); appdata != "" {
-		candidates = append(candidates,
-			filepath.Join(appdata, "Tencent", "WeChat", "engineConfig.json"),
-			filepath.Join(appdata, "Tencent", "xwechat", "engineConfig.json"),
-		)
-	}
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, "Documents", "WeChat Files", "engineConfig.json"),
-			filepath.Join(home, "Library", "Containers", "com.tencent.xinWeChat", "Data", "engineConfig.json"),
-		)
-	}
-	for _, c := range candidates {
-		if fi, err := os.Lstat(c); err == nil && fi.Mode().IsRegular() {
-			return c
+// Search bounds for FindEngineConfig: engineConfig.json lives at most
+// a few levels below a WeChat data root (e.g.
+// Documents\xwechat_files\all_users\config\engineConfig.json), and
+// account trees can be huge, so the walk is depth- and count-capped.
+const (
+	maxEngineConfigDepth     = 3
+	maxEngineConfigDirsPerRt = 2048
+	maxEngineConfigDirsTotal = 8192
+	engineConfigFileName     = "engineConfig.json"
+)
+
+// engineConfigRoots lists WeChat data roots across client generations:
+// WeChat 3.x (Tencent\WeChat, Documents\WeChat Files), Weixin 4.x
+// (Tencent\Weixin / Tencent\xwechat under Roaming or Local,
+// Documents\xwechat_files / Weixin Files, incl. OneDrive-redirected
+// Documents), and the macOS container.
+func engineConfigRoots() []string {
+	var roots []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			roots = append(roots, p)
 		}
 	}
-	return ""
+	for _, env := range []string{"APPDATA", "LOCALAPPDATA"} {
+		if base := os.Getenv(env); base != "" {
+			for _, name := range []string{"WeChat", "Weixin", "xwechat"} {
+				add(filepath.Join(base, "Tencent", name))
+			}
+		}
+	}
+	docNames := []string{"WeChat Files", "xwechat_files", "Weixin Files"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, name := range docNames {
+			add(filepath.Join(home, "Documents", name))
+		}
+		add(filepath.Join(home, "Library", "Containers",
+			"com.tencent.xinWeChat", "Data"))
+	}
+	if od := os.Getenv("OneDrive"); od != "" {
+		for _, name := range docNames {
+			add(filepath.Join(od, "Documents", name))
+		}
+	}
+	return roots
+}
+
+// skipEngineConfigDir prunes cache/blob trees that never hold
+// engineConfig.json but would burn the directory budget.
+func skipEngineConfigDir(name string) bool {
+	switch strings.ToLower(name) {
+	case "cache", "code cache", "gpucache", "crashpad",
+		"blob_storage", "service worker", "filestorage":
+		return true
+	}
+	return false
+}
+
+// FindEngineConfig searches known WeChat data locations. When several
+// engineConfig.json files exist (old 3.x tree plus new 4.x tree, or
+// several accounts), the most recently modified one wins — that is
+// the tree the running client actually uses; ties break toward the
+// shallower path, then the earlier root. Symlinked files/dirs are
+// never followed (Patch refuses symlinked configs anyway).
+func FindEngineConfig() string {
+	return findEngineConfigIn(engineConfigRoots())
+}
+
+func findEngineConfigIn(roots []string) string {
+	type candidate struct {
+		path    string
+		mod     time.Time
+		depth   int
+		rootIdx int
+	}
+	type queueItem struct {
+		dir     string
+		depth   int
+		rootIdx int
+	}
+	var best *candidate
+	seenFile := map[string]bool{}
+	totalDirs := 0
+	for rootIdx, root := range roots {
+		// Breadth-first per root so shallow, likely locations
+		// (root, all_users\config) are reached before deep
+		// account trees consume the budget.
+		queue := []queueItem{{dir: root, depth: 0, rootIdx: rootIdx}}
+		dirsThisRoot := 0
+		for len(queue) > 0 {
+			if dirsThisRoot >= maxEngineConfigDirsPerRt ||
+				totalDirs >= maxEngineConfigDirsTotal {
+				break
+			}
+			item := queue[0]
+			queue = queue[1:]
+			dirsThisRoot++
+			totalDirs++
+			entries, err := os.ReadDir(item.dir)
+			if err != nil {
+				continue
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].Name() < entries[j].Name()
+			})
+			for _, e := range entries {
+				if e.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				full := filepath.Join(item.dir, e.Name())
+				if e.IsDir() {
+					if item.depth < maxEngineConfigDepth &&
+						!skipEngineConfigDir(e.Name()) {
+						queue = append(queue, queueItem{
+							dir: full, depth: item.depth + 1,
+							rootIdx: item.rootIdx,
+						})
+					}
+					continue
+				}
+				if !strings.EqualFold(e.Name(), engineConfigFileName) ||
+					seenFile[full] {
+					continue
+				}
+				fi, err := os.Lstat(full)
+				if err != nil || !fi.Mode().IsRegular() {
+					continue
+				}
+				seenFile[full] = true
+				cand := candidate{
+					path: full, mod: fi.ModTime(),
+					depth: item.depth, rootIdx: item.rootIdx,
+				}
+				if best == nil || cand.mod.After(best.mod) ||
+					(cand.mod.Equal(best.mod) &&
+						(cand.depth < best.depth ||
+							(cand.depth == best.depth &&
+								cand.rootIdx < best.rootIdx))) {
+					c := cand
+					best = &c
+				}
+			}
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.path
 }
 
 func parseConfig(raw []byte) (map[string]any, error) {

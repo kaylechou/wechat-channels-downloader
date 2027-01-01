@@ -336,6 +336,40 @@ QMenu::separator {
     background: rgba(140, 200, 255, 0.30);
     margin: 5px 8px;
 }
+/* 菜单勾选项（清晰度/仅音频）的指示器：默认勾选标记在深底上看不清，
+   选中给实心青块、未选给深底描边框。 */
+QMenu::indicator {
+    width: 14px; height: 14px;
+    border: 1px solid rgba(150, 220, 255, 0.65);
+    border-radius: 4px;
+    background: rgba(6, 22, 52, 0.60);
+}
+QMenu::indicator:checked { background: #2fa8ff; }
+QMenu::item:checked { color: #ffffff; font-weight: bold; }
+/* 菜单栏：与 QMenu 同一套深蓝底浅字，选中/按下高亮，禁用变淡；
+   不给样式会是系统浅底配继承的浅字，重蹈弹窗白底白字。 */
+QMenuBar {
+    background: rgba(4, 16, 40, 0.65);
+    color: #eaf4ff;
+    border-bottom: 1px solid rgba(140, 200, 255, 0.30);
+    spacing: 4px;
+    padding: 2px 6px;
+}
+QMenuBar::item {
+    background: transparent;
+    color: #eaf4ff;
+    padding: 5px 12px;
+    border-radius: 7px;
+}
+QMenuBar::item:selected {
+    background: rgba(64, 170, 255, 0.50);
+    color: #ffffff;
+}
+QMenuBar::item:pressed {
+    background: rgba(30, 90, 190, 0.75);
+    color: #ffffff;
+}
+QMenuBar::item:disabled { color: rgba(220, 235, 250, 0.45); }
 )QSS");
     return sheet;
 }

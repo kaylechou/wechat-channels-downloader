@@ -52,7 +52,7 @@ import (
 // below is only the local-dev fallback. It was a const 0.1.0 through
 // the 0.1.2 package, so the installed app reported 0.1.0 (user device
 // screenshot 2027-01-01) and update checks always saw a newer release.
-var Version = "0.1.3"
+var Version = "0.1.4"
 
 // BuildID identifies the exact build (injected at release build time via
 // -ldflags -X wcd/internal/api.BuildID=<id>); "dev" for local builds.
@@ -139,7 +139,7 @@ func (s *Server) HTTPServer(addr string) *http.Server {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      90 * time.Second, // update check / trust install can be slow
+		WriteTimeout:      35 * time.Minute, // update download is synchronous (segmented+resume); UI timeout 10m
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -157,6 +157,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/diag", s.wrap(http.MethodPost, s.handleDiag))
 	mux.HandleFunc("/api/cert/uninstall", s.wrap(http.MethodPost, s.handleCertUninstall))
 	mux.HandleFunc("/api/update/check", s.wrap(http.MethodGet, s.handleUpdateCheck))
+	mux.HandleFunc("/api/update/download", s.wrap(http.MethodPost, s.handleUpdateDownload))
+	mux.HandleFunc("/api/update/install", s.wrap(http.MethodPost, s.handleUpdateInstall))
+	mux.HandleFunc("/api/repair/compat", s.wrap(http.MethodPost, s.handleRepairCompat))
+	mux.HandleFunc("/api/repair/restore", s.wrap(http.MethodPost, s.handleRepairRestore))
 	mux.HandleFunc("/api/shutdown", s.wrap(http.MethodPost, s.handleShutdown))
 	return mux
 }
@@ -1657,8 +1661,10 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	assetName, _, _ := update.PickAppAsset(rel, runtime.GOOS, runtime.GOARCH)
 	out := map[string]any{
 		"ok": true, "version": Version, "current": Version, "latest": rel.Tag,
+		"asset_name": assetName,
 		"has_update": update.IsNewer(Version, rel.Tag), "notes": rel.Notes,
 		"assets": rel.Assets, "html_url": rel.HTMLURL, "repo": repo,
 		"ffmpeg_current_version": s.ffmpegVersion(r.Context()),
