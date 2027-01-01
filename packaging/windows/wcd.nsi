@@ -1,0 +1,112 @@
+; 微信视频号下载器 (WCD) NSIS installer — per-user, no admin.
+;
+; Canonical staging layout (produced by build-windows.ps1, checked by
+; tools/verify_staging.py). File names must match exactly:
+;   WeChatChannelsDownloader.exe  Qt UI (app/CMakeLists.txt OUTPUT_NAME)
+;   wcd.exe                       Go core
+;   Qt6*.dll, platforms\, styles\, imageformats\, translations\,
+;   VC runtime DLLs               windeployqt --compiler-runtime output
+;   ffmpeg\ffmpeg.exe, ffmpeg\ffprobe.exe, ffmpeg\LICENSE
+;   rules\channels-rules.json
+;   components-provenance.json
+;   aria2\aria2c.exe              optional, included if present in staging
+;
+; Build:  makensis /DSTAGE=<staging dir> /DVERSION=<x.y.z> wcd.nsi
+; Install dir: %LOCALAPPDATA%\Programs\WCD (per-user; system proxy and
+; trust store changes the app makes are per-user too, so admin is never
+; needed and Program Files is never touched).
+
+Unicode True
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+!ifndef STAGE
+  !error "STAGE not defined: makensis /DSTAGE=<staging dir> /DVERSION=<x.y.z> wcd.nsi"
+!endif
+!ifndef VERSION
+  !define VERSION "0.1.0"
+!endif
+!ifndef OUTFILE
+  !define OUTFILE "WCD-Setup-${VERSION}.exe"
+!endif
+
+Name "微信视频号下载器"
+OutFile "${OUTFILE}"
+InstallDir "$LOCALAPPDATA\Programs\WCD"
+InstallDirRegKey HKCU "Software\WCD" "InstallDir"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "微信视频号下载器"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "CompanyName" "JK SPACE"
+
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\WeChatChannelsDownloader.exe"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Function .onInit
+  ; Refuse to overwrite a running instance (locked exe = half-updated app).
+  nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq WeChatChannelsDownloader.exe" | find /I "WeChatChannelsDownloader.exe"'
+  Pop $0
+  ${If} $0 == 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "微信视频号下载器正在运行，请先退出再安装/升级。"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+  ; Whole staging tree: UI + core + Qt DLL deployment + ffmpeg + rules.
+  ; verify_staging.py has already asserted the required files exist.
+  File /r "${STAGE}\*.*"
+
+  CreateShortcut "$DESKTOP\微信视频号下载器.lnk" "$INSTDIR\WeChatChannelsDownloader.exe"
+  CreateDirectory "$SMPROGRAMS\微信视频号下载器"
+  CreateShortcut "$SMPROGRAMS\微信视频号下载器\微信视频号下载器.lnk" "$INSTDIR\WeChatChannelsDownloader.exe"
+  CreateShortcut "$SMPROGRAMS\微信视频号下载器\卸载.lnk" "$INSTDIR\Uninstall.exe"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\WCD" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayName" "微信视频号下载器"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "Publisher" "JK SPACE"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  ; 1) Restore network + trust BEFORE deleting files, via the core's
+  ;    cleanup hook: restore the backed-up system proxy (only if this app
+  ;    set it), remove the local CA from the user trust store, restore
+  ;    engineConfig if compatibility mode is on. The hook is idempotent.
+  ;    Contract: `wcd.exe cleanup --uninstall` exits 0 only when every
+  ;    restore step succeeded or was not needed.
+  ClearErrors
+  ExecWait '"$INSTDIR\wcd.exe" cleanup --uninstall' $0
+  ${If} $0 != 0
+    ; Older core without the hook: at least remove the CA files/trust.
+    ExecWait '"$INSTDIR\wcd.exe" ca remove' $1
+    MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（退出码 $0）。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置；$\n并在证书管理器（当前用户 → 受信任的根证书颁发机构）中删除 WCD Local CA（如仍存在）。"
+  ${EndIf}
+
+  ; 2) Shortcuts + registry (per-user only).
+  Delete "$DESKTOP\微信视频号下载器.lnk"
+  RMDir /r "$SMPROGRAMS\微信视频号下载器"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD"
+  DeleteRegKey HKCU "Software\WCD"
+
+  ; 3) Program files. User data (~\.wcd: CA, settings, diag) and downloads
+  ;    are kept unless the user explicitly chooses to delete data.
+  RMDir /r "$INSTDIR"
+  MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除本机数据（$PROFILE\.wcd，含本地证书与设置）？$\n已下载的视频不在此目录，不受影响。" IDNO keepData
+    RMDir /r "$PROFILE\.wcd"
+  keepData:
+SectionEnd

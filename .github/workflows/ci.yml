@@ -1,0 +1,138 @@
+name: ci
+on: [push, pull_request, workflow_dispatch]
+
+# Coverage: core on all three OSes (vet/test/build), Windows Qt+NSIS
+# packaging skeleton, macOS Qt compile. Mac FFmpeg is pending-pin in
+# packaging/components.lock.json, so the Mac job builds core+Qt only and
+# must not produce a releasable bundle until hashes are pinned.
+# NOTE: this repo has no .git remote yet (audit 2027-01-01); these
+# workflows have never run on GitHub. First push must watch them green.
+
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: gofmt check
+        if: runner.os == 'Linux'
+        working-directory: core
+        shell: bash
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
+      - name: vet + test
+        working-directory: core
+        run: |
+          go vet ./...
+          go test ./...
+      - name: build core (native)
+        working-directory: core
+        shell: bash
+        run: |
+          mkdir -p ../dist
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          go build -trimpath -o "../dist/wcd-${RUNNER_OS}${ext}" ./cmd/wcd
+          "../dist/wcd-${RUNNER_OS}${ext}" version || true
+      - name: cross build (linux job)
+        if: runner.os == 'Linux'
+        working-directory: core
+        shell: bash
+        run: |
+          GOOS=windows GOARCH=amd64 go build -o ../dist/wcd-windows-amd64.exe ./cmd/wcd
+          GOOS=darwin GOARCH=arm64 go build -o ../dist/wcd-darwin-arm64 ./cmd/wcd
+          GOOS=darwin GOARCH=amd64 go build -o ../dist/wcd-darwin-amd64 ./cmd/wcd
+          GOOS=linux GOARCH=amd64 go build -o ../dist/wcd-linux-amd64 ./cmd/wcd
+          cd ../dist && sha256sum wcd-* > SHA256SUMS-core.txt && cat SHA256SUMS-core.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wcd-core-${{ matrix.os }}
+          path: dist/
+
+  packaging-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: lockfile + tool self-tests
+        run: |
+          python3 tools/fetch_components.py --check
+          python3 tools/fetch_components.py --list
+          python3 -m py_compile tools/fetch_components.py tools/verify_staging.py \
+            tools/make_portable.py tools/make_manifest.py
+          python3 tools/test_packaging_tools.py
+          python3 tools/make_manifest.py --app-version 0.0.0-ci --out /tmp/manifest.json
+          python3 -c "import json; m=json.load(open('/tmp/manifest.json')); \
+            ids=[c['id'] for c in m['components']]; \
+            assert ids==['app','ffmpeg','aria2c','rules','qt-runtime'], ids; \
+            ff=[c for c in m['components'] if c['id']=='ffmpeg'][0]; \
+            assert all(a['sha256'] for a in ff['assets']); print('manifest OK', ids)"
+
+  windows-package:
+    # Real Qt + windeployqt + pinned FFmpeg + NSIS + portable zip.
+    # Runs on dispatch and on tags; on PRs it is skipped to save the
+    # ~120MB FFmpeg download (cached by lockfile hash when it does run).
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Cache pinned components
+        uses: actions/cache@v4
+        with:
+          path: .cache/components
+          key: components-${{ hashFiles('packaging/components.lock.json') }}
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build installer + portable
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $env:GITHUB_REF -replace 'refs/tags/v','' } else { '0.0.0-ci' }
+          .\packaging\windows\build-windows.ps1 -Version $version -QtDir $env:QT_ROOT_DIR -WithAria2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wcd-windows-package
+          path: |
+            dist/WCD-Setup-*.exe
+            dist/WCD-portable-*.zip
+            dist/stage-windows-amd64.sha256
+
+  macos-qt:
+    # Compile-check only until Mac FFmpeg hashes are pinned; the bundle
+    # produced here is a dev bundle and is NOT uploaded as a release asset.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          cache: true
+      - name: Build dev bundle (no ffmpeg, not releasable)
+        run: |
+          export QTDIR="$QT_ROOT_DIR"
+          ./packaging/macos/build-macos.sh 0.0.0-ci arm64 --skip-ffmpeg-dev

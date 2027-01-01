@@ -1,0 +1,69 @@
+name: release
+# Tag v<x.y.z> -> draft GitHub Release with Windows installer + portable,
+# component manifest and SHA256SUMS. Draft on purpose: a human checks the
+# artifacts (and mirrors to Enzonic/pluwen, TG push once) before publishing.
+# Mac assets join once Mac FFmpeg hashes are pinned in components.lock.json.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without v prefix, e.g. 0.2.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.23' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          arch: win64_msvc2022_64
+          cache: true
+      - uses: actions/cache@v4
+        with:
+          path: .cache/components
+          key: components-${{ hashFiles('packaging/components.lock.json') }}
+      - run: choco install nsis -y --no-progress
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $v = if ('${{ inputs.version }}') { '${{ inputs.version }}' }
+               else { $env:GITHUB_REF -replace 'refs/tags/v','' }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - name: Build
+        shell: pwsh
+        run: .\packaging\windows\build-windows.ps1 -Version $env:VERSION -QtDir $env:QT_ROOT_DIR -WithAria2
+      - name: Manifest + checksums
+        shell: pwsh
+        run: |
+          python tools/make_manifest.py --app-version $env:VERSION `
+            --asset-dir dist --out dist/components-manifest.json
+          Get-ChildItem dist -File |
+            Where-Object { $_.Name -match '^(WCD-|components-manifest)' } |
+            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+            Out-File dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+      - name: Draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          tag_name: v${{ env.VERSION }}
+          name: 微信视频号下载器 v${{ env.VERSION }}
+          files: |
+            dist/WCD-Setup-*.exe
+            dist/WCD-portable-*.zip
+            dist/components-manifest.json
+            dist/SHA256SUMS.txt
+          body: |
+            草稿：发布前人工核对安装包/便携版、同步 Enzonic（只留最新）与
+            pluwen、TG 只 push 一份。未签名，Windows 可能弹 SmartScreen。

@@ -1,0 +1,83 @@
+# Build WCD for Windows: Go core + Qt UI + windeployqt + pinned FFmpeg,
+# then NSIS installer and/or portable zip. Per-user install, no admin.
+#
+# Prerequisites: Go 1.23+, Qt 6 (MSVC x64) with windeployqt, CMake,
+# Python 3, NSIS 3 (makensis) for the installer.
+# Usage:
+#   .\build-windows.ps1 -Version 0.2.0 -QtDir C:\Qt\6.8.0\msvc2022_64
+#   .\build-windows.ps1 -Version 0.2.0 -SkipQt   # core+ffmpeg staging only (CI skeleton)
+param(
+    [Parameter(Mandatory = $true)][string]$Version,
+    [string]$QtDir = $env:QTDIR,
+    [switch]$SkipQt,
+    [switch]$WithAria2,
+    [switch]$PortableOnly
+)
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$Stage = Join-Path $Root "dist\stage-windows-amd64"
+$Dist = Join-Path $Root "dist"
+New-Item -ItemType Directory -Force $Stage, $Dist | Out-Null
+
+# 1) Go core -> wcd.exe (canonical name; NSIS + Qt launcher agree on it)
+Push-Location (Join-Path $Root "core")
+$env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+$BuildId = "$Version+" + (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
+go build -trimpath -ldflags "-s -w -X wcd/internal/api.BuildID=$BuildId" -o (Join-Path $Stage "wcd.exe") ./cmd/wcd
+Pop-Location
+if ($LASTEXITCODE -ne 0) { throw "core build failed" }
+
+# 2) Qt UI -> WeChatChannelsDownloader.exe + DLL deployment.
+#    windeployqt copies Qt6Core/Gui/Widgets/Network DLLs, platforms\
+#    qwindows.dll, styles/imageformats/translations, and (with
+#    --compiler-runtime) the VC++ runtime DLLs app-locally, so the
+#    per-user install needs no admin and no system vcredist.
+if (-not $SkipQt) {
+    if (-not $QtDir) { throw "QtDir not set (pass -QtDir or set QTDIR); use -SkipQt for core-only staging" }
+    $Build = Join-Path $Root "dist\qt-build"
+    cmake -S (Join-Path $Root "app") -B $Build -DCMAKE_PREFIX_PATH=$QtDir -DCMAKE_BUILD_TYPE=Release
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+    cmake --build $Build --config Release
+    if ($LASTEXITCODE -ne 0) { throw "Qt build failed" }
+    $UiExe = Get-ChildItem -Recurse $Build -Filter "WeChatChannelsDownloader.exe" | Select-Object -First 1
+    if (-not $UiExe) { throw "WeChatChannelsDownloader.exe not produced" }
+    Copy-Item $UiExe.FullName (Join-Path $Stage "WeChatChannelsDownloader.exe") -Force
+    & (Join-Path $QtDir "bin\windeployqt.exe") --release --compiler-runtime `
+        --no-translations:$false (Join-Path $Stage "WeChatChannelsDownloader.exe")
+    if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+}
+
+# 3) Pinned FFmpeg (+ optional aria2c) from official builds, hash-verified
+#    against packaging/components.lock.json before extraction.
+$fetchArgs = @("$Root\tools\fetch_components.py", "--platform", "windows",
+               "--arch", "amd64", "--staging", $Stage)
+if ($WithAria2) { $fetchArgs += @("--component", "ffmpeg", "--component", "aria2c") }
+python @fetchArgs
+if ($LASTEXITCODE -ne 0) { throw "component fetch failed" }
+
+# 4) Rules + provenance already in staging; copy rules.
+New-Item -ItemType Directory -Force (Join-Path $Stage "rules") | Out-Null
+Copy-Item (Join-Path $Root "rules\channels-rules.json") (Join-Path $Stage "rules\") -Force
+
+# 5) Verify staging (required files, no private keys/backups, manifest).
+$verifyArgs = @("$Root\tools\verify_staging.py", "--platform", "windows", "--staging", $Stage)
+if ($SkipQt) { $verifyArgs += "--allow-missing-qt" }
+python @verifyArgs | Out-File (Join-Path $Dist "stage-windows-amd64.sha256") -Encoding utf8
+if ($LASTEXITCODE -ne 0) { throw "staging verification failed" }
+
+# 6) Portable zip (same staging + portable marker; data stays in .\data).
+python "$Root\tools\make_portable.py" --staging $Stage `
+    --out (Join-Path $Dist "WCD-portable-$Version.zip") --version $Version
+if ($LASTEXITCODE -ne 0) { throw "portable packaging failed" }
+
+# 7) NSIS installer (per-user). Skipped for core-only staging: an
+#    installer without the UI must never ship.
+if (-not $SkipQt -and -not $PortableOnly) {
+    $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+    if (-not $makensis) { throw "makensis not found (install NSIS 3)" }
+    & $makensis.Source "/DSTAGE=$Stage" "/DVERSION=$Version" `
+        "/DOUTFILE=$Dist\WCD-Setup-$Version.exe" "$PSScriptRoot\wcd.nsi"
+    if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
+}
+Write-Host "Done. Artifacts in $Dist"
+Get-ChildItem $Dist -File | Format-Table Name, Length

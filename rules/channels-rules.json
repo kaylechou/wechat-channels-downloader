@@ -1,0 +1,1 @@
+{"api_path_hints":["feed","detail","finder","channels","object","profile"],"media_hosts":["finder.video.qq.com","video.qq.com"],"mitm_hosts":["channels.weixin.qq.com","liteapp.weixin.qq.com","finder.video.qq.com"],"notes":"规则 v1：微信改版后更新域名/路径提示并签名发布，应用热加载","version":1}

@@ -1,0 +1,23 @@
+# 本地工作目录与构建产物，不进仓库
+hidden_files/
+files/
+__pycache__/
+*.pyc
+*.part
+*.part.state
+*.stash.part
+wcd
+wcd-*
+*.exe
+*.zip
+*.dmg
+dist/
+release-*/
+# 本机证书与私钥，绝不进仓库
+*.pem
+*.key
+*.crt
+*.cer
+# 组件二进制（FFmpeg/Aria2c 等）由工具内组件更新下载，不随源码仓库分发
+/ffmpeg/
+/aria2c*

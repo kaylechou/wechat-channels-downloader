@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Build WCD for macOS: Go core + Qt .app + macdeployqt + pinned FFmpeg.
+# Unsigned / not notarized (same policy as the Pro tool): first launch
+# needs right-click -> Open; quarantine can be cleared with
+#   xattr -cr /Applications/微信视频号下载器.app
+#
+# Prerequisites: Go 1.23+, Qt 6 with macdeployqt, CMake, Python 3.
+# Usage: ./build-macos.sh <version> [arm64|amd64] [--skip-qt]
+# FFmpeg for both Mac arches is pending-pin in components.lock.json;
+# this script fails closed at the fetch step until hashes are pinned
+# (see packaging/COMPONENTS.md). Core+Qt compile can still be checked
+# with --skip-ffmpeg-dev, which produces a clearly-marked dev bundle
+# that must not be released.
+set -euo pipefail
+
+VERSION="${1:?usage: build-macos.sh <version> [arm64|amd64]}"
+ARCH="${2:-$(uname -m)}"
+case "$ARCH" in arm64|aarch64) ARCH=arm64 ;; x86_64) ARCH=amd64 ;; esac
+SKIP_FFMPEG_DEV=0
+[ "${3:-}" = "--skip-ffmpeg-dev" ] && SKIP_FFMPEG_DEV=1
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DIST="$ROOT/dist"
+APP="$DIST/微信视频号下载器.app"
+MACOS_DIR="$APP/Contents/MacOS"
+mkdir -p "$DIST" "$MACOS_DIR"
+
+# 1) Go core -> Contents/MacOS/wcd
+BUILD_ID="$VERSION+$(date -u +%Y%m%d%H%M%S)"
+(cd "$ROOT/core" && GOOS=darwin GOARCH="$ARCH" CGO_ENABLED=0 \
+  go build -trimpath -ldflags "-s -w -X wcd/internal/api.BuildID=$BUILD_ID" -o "$MACOS_DIR/wcd" ./cmd/wcd)
+
+# 2) Qt UI -> .app (CMake MACOSX_BUNDLE), then macdeployqt embeds the
+#    Qt frameworks + platform plugin inside the bundle.
+BUILD="$DIST/qt-build-macos-$ARCH"
+cmake -S "$ROOT/app" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  ${QTDIR:+-DCMAKE_PREFIX_PATH="$QTDIR"} \
+  -DCMAKE_OSX_ARCHITECTURES="$([ "$ARCH" = arm64 ] && echo arm64 || echo x86_64)"
+cmake --build "$BUILD" --config Release
+BUILT_APP="$(find "$BUILD" -maxdepth 3 -name '*.app' | head -1)"
+[ -n "$BUILT_APP" ] || { echo "Qt .app not produced" >&2; exit 1; }
+# Merge built bundle over our staging bundle (keep core already placed).
+cp -R "$BUILT_APP/Contents/." "$APP/Contents/"
+# CMake names the executable WeChatChannelsDownloader; keep that canonical.
+MACDEPLOYQT="${QTDIR:+$QTDIR/bin/}macdeployqt"
+"$MACDEPLOYQT" "$APP" -always-overwrite
+
+# 3) Pinned FFmpeg (fail-closed until Mac hashes are pinned).
+if [ "$SKIP_FFMPEG_DEV" = 1 ]; then
+  echo "WARNING: --skip-ffmpeg-dev: bundle has NO ffmpeg, dev only, do not release" >&2
+  mkdir -p "$MACOS_DIR/ffmpeg"
+  echo "dev bundle without ffmpeg" > "$MACOS_DIR/ffmpeg/README-DEV.txt"
+  echo '[]' > "$MACOS_DIR/components-provenance.json"
+else
+  python3 "$ROOT/tools/fetch_components.py" --platform darwin --arch "$ARCH" \
+    --staging "$MACOS_DIR"
+fi
+
+# 4) Rules.
+mkdir -p "$MACOS_DIR/rules"
+cp "$ROOT/rules/channels-rules.json" "$MACOS_DIR/rules/"
+
+# 5) Verify + ad-hoc sign (unsigned distribution; ad-hoc keeps Gatekeeper
+#    behaviour predictable for right-click-open, it is not Developer ID).
+if [ "$SKIP_FFMPEG_DEV" = 0 ]; then
+  python3 "$ROOT/tools/verify_staging.py" --platform darwin --staging "$APP" \
+    > "$DIST/stage-macos-$ARCH.sha256"
+fi
+codesign --force --deep --sign - "$APP" || \
+  echo "WARNING: ad-hoc codesign failed; bundle is unsigned" >&2
+
+# 6) Zip with ditto (preserves bundle structure/symlinks).
+OUT="$DIST/WCD-$VERSION-macos-$ARCH.zip"
+rm -f "$OUT"
+ditto -c -k --keepParent "$APP" "$OUT"
+echo "Done: $OUT"
+echo "Uninstall: run the in-app cleanup first (restore proxy/trust), then"
+echo "drag the .app to Trash and optionally delete ~/.wcd."
