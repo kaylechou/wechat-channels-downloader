@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3（2027-01-01 发布）
+- [packaging] 版本号显示修复（用户真机截图：0.1.2 包安装后标题与
+  核心自报 0.1.0）：核心 api.Version、Qt 界面、CMake 三处写死
+  0.1.0，发版版本号此前只进文件名/NSIS/清单。现单一来源注入——
+  打包脚本把同一 $Version 经 -ldflags -X 注入核心、-DWCD_VERSION
+  注入界面、/DVERSION 注入安装程序；打包时实查核心自报版本与
+  界面二进制版本串，不符即构建失败；NSIS 缺 /DVERSION 改报错
+  不再静默用旧默认；test_packaging_tools.py 加注入回归守卫。
+  附带修复更新检查因自报旧版永远提示有新版。真机复验待用户
+  装 0.1.3 看标题/日志版本。
+
 ## 0.1.2（2027-01-01 发布）
 - [ui] 所有弹窗空白修复（用户真机截图）：QSS 浅字级联进
   QMessageBox/QFileDialog 但背景未覆盖、白底白字。GlassStyle

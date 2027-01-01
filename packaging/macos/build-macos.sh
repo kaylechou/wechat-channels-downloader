@@ -37,12 +37,23 @@ mkdir -p "$DIST" "$MACOS_DIR"
 # 1) Go core -> Contents/MacOS/wcd
 BUILD_ID="$VERSION+$(date -u +%Y%m%d%H%M%S)"
 (cd "$ROOT/core" && GOOS=darwin GOARCH="$ARCH" CGO_ENABLED=0 \
-  go build -trimpath -ldflags "-s -w -X wcd/internal/api.BuildID=$BUILD_ID" -o "$MACOS_DIR/wcd" ./cmd/wcd)
+  go build -trimpath -ldflags "-s -w -X wcd/internal/api.Version=$VERSION -X wcd/internal/api.BuildID=$BUILD_ID" -o "$MACOS_DIR/wcd" ./cmd/wcd)
+# Version-injection guard when the built core can run on this host
+# (0.1.2 package reported 0.1.0 on device).
+case "$(uname -m)" in
+  arm64|aarch64) HOST_ARCH=arm64 ;; x86_64) HOST_ARCH=amd64 ;; *) HOST_ARCH="" ;;
+esac
+if [ "$HOST_ARCH" = "$ARCH" ]; then
+  CORE_VERSION="$("$MACOS_DIR/wcd" version | awk '{print $1}')"
+  [ "$CORE_VERSION" = "$VERSION" ] || {
+    echo "core version mismatch: built $CORE_VERSION, expected $VERSION" >&2; exit 1; }
+fi
 
 # 2) Qt UI -> .app (CMake MACOSX_BUNDLE), then macdeployqt embeds the
 #    Qt frameworks + platform plugin inside the bundle.
 BUILD="$DIST/qt-build-macos-$ARCH"
 cmake -S "$ROOT/app" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  -DWCD_VERSION="$VERSION" \
   ${QTDIR:+-DCMAKE_PREFIX_PATH="$QTDIR"} \
   -DCMAKE_OSX_ARCHITECTURES="$([ "$ARCH" = arm64 ] && echo arm64 || echo x86_64)"
 cmake --build "$BUILD" --config Release

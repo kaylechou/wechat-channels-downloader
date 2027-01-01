@@ -21,7 +21,13 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName(QStringLiteral("JKSPACE"));
     QApplication::setApplicationName(QStringLiteral("WeChatChannelsDownloader"));
     QApplication::setApplicationDisplayName(QStringLiteral("微信视频号下载助手"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1.0")); // 与核心 api.Version / CMake 一致
+#ifdef WCD_VERSION
+    // Injected by CMake (-DWCD_VERSION=<x.y.z> from the packaging
+    // scripts, same value as core api.Version / NSIS /DVERSION).
+    QApplication::setApplicationVersion(QStringLiteral(WCD_VERSION));
+#else
+    QApplication::setApplicationVersion(QStringLiteral("0.1.3")); // 本地开发兜底
+#endif
 
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icon.png")));
     wcd::MainWindow window;

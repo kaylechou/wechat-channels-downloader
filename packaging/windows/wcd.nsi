@@ -28,7 +28,7 @@ Unicode True
   !error "STAGE not defined: makensis /DSTAGE=<staging dir> /DVERSION=<x.y.z> wcd.nsi"
 !endif
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !error "VERSION not defined: makensis /DSTAGE=<staging dir> /DVERSION=<x.y.z> wcd.nsi (no silent stale default)"
 !endif
 !ifndef OUTFILE
   !define OUTFILE "WCD-Setup-${VERSION}.exe"

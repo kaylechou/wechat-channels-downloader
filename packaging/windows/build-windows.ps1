@@ -27,9 +27,15 @@ New-Item -ItemType Directory -Force $Stage, $Dist | Out-Null
 Push-Location (Join-Path $Root "core")
 $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
 $BuildId = "$Version+" + (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
-go build -trimpath -ldflags "-s -w -X wcd/internal/api.BuildID=$BuildId" -o (Join-Path $Stage "wcd.exe") ./cmd/wcd
+go build -trimpath -ldflags "-s -w -X wcd/internal/api.Version=$Version -X wcd/internal/api.BuildID=$BuildId" -o (Join-Path $Stage "wcd.exe") ./cmd/wcd
 Pop-Location
 if ($LASTEXITCODE -ne 0) { throw "core build failed" }
+# Version-injection guard (0.1.2 package reported 0.1.0 on device):
+# the built core must self-report exactly $Version, not the dev fallback.
+$coreVersion = (& (Join-Path $Stage "wcd.exe") version) -split '\s+' | Select-Object -First 1
+if ($coreVersion -ne $Version) {
+    throw "core version mismatch: built $coreVersion, expected $Version"
+}
 
 # 2) Qt UI -> WeChatChannelsDownloader.exe + DLL deployment.
 #    windeployqt copies Qt6Core/Gui/Widgets/Network DLLs, platforms\
@@ -39,13 +45,20 @@ if ($LASTEXITCODE -ne 0) { throw "core build failed" }
 if (-not $SkipQt) {
     if (-not $QtDir) { throw "QtDir not set (pass -QtDir or set QTDIR); use -SkipQt for core-only staging" }
     $Build = Join-Path $Root "dist\qt-build"
-    cmake -S (Join-Path $Root "app") -B $Build -DCMAKE_PREFIX_PATH=$QtDir -DCMAKE_BUILD_TYPE=Release
+    cmake -S (Join-Path $Root "app") -B $Build -DCMAKE_PREFIX_PATH=$QtDir -DCMAKE_BUILD_TYPE=Release "-DWCD_VERSION=$Version"
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
     cmake --build $Build --config Release
     if ($LASTEXITCODE -ne 0) { throw "Qt build failed" }
     $UiExe = Get-ChildItem -Recurse $Build -Filter "WeChatChannelsDownloader.exe" | Select-Object -First 1
     if (-not $UiExe) { throw "WeChatChannelsDownloader.exe not produced" }
     Copy-Item $UiExe.FullName (Join-Path $Stage "WeChatChannelsDownloader.exe") -Force
+    # Same guard for the UI: its UTF-16 version literal must be $Version
+    # (title bar showed the stale hardcoded 0.1.0 in the 0.1.2 package).
+    $uiBytes = [IO.File]::ReadAllBytes((Join-Path $Stage "WeChatChannelsDownloader.exe"))
+    $uiText = [Text.Encoding]::Unicode.GetString($uiBytes)
+    if (-not $uiText.Contains($Version)) {
+        throw "UI version string $Version not found in WeChatChannelsDownloader.exe"
+    }
     # windeployqt boolean flags take NO value (second review 6.1):
     # "--no-translations:$false" / "--compiler-runtime=true" are not
     # valid windeployqt syntax -- a boolean switch is either present

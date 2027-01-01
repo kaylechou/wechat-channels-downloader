@@ -46,9 +46,13 @@ import (
 	"wcd/internal/update"
 )
 
-// Version is the single version string for core and UI (CMake project
-// version and QApplication version must match this).
-const Version = "0.1.0"
+// Version is the single version string for core and UI. Release builds
+// MUST inject it (-ldflags -X wcd/internal/api.Version=<x.y.z>, same
+// value passed to CMake -DWCD_VERSION and NSIS /DVERSION); the literal
+// below is only the local-dev fallback. It was a const 0.1.0 through
+// the 0.1.2 package, so the installed app reported 0.1.0 (user device
+// screenshot 2027-01-01) and update checks always saw a newer release.
+var Version = "0.1.3"
 
 // BuildID identifies the exact build (injected at release build time via
 // -ldflags -X wcd/internal/api.BuildID=<id>); "dev" for local builds.

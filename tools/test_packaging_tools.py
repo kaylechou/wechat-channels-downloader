@@ -259,6 +259,40 @@ def main():
             assert all(v < 0.55 for v in luminance(bg)), \
                 f"{selector} background too light for white text: {bg}"
 
+    # Version-injection regression (0.1.2 package showed 0.1.0 on
+    # device): core/UI/CMake had the version hardcoded and the release
+    # version only reached file names. The packaging scripts must
+    # inject the same $Version into core (-ldflags -X api.Version),
+    # UI (CMake -DWCD_VERSION) and NSIS (/DVERSION), verify the built
+    # binaries self-report it, and no source may hardcode a version
+    # that disagrees with the others' dev fallback.
+    def read(rel):
+        return open(os.path.join(ROOT, rel), encoding="utf-8").read()
+
+    ps1 = read("packaging/windows/build-windows.ps1")
+    assert "-X wcd/internal/api.Version=$Version" in ps1
+    assert '"-DWCD_VERSION=$Version"' in ps1
+    assert "core version mismatch" in ps1
+    assert "UI version string" in ps1
+    sh = read("packaging/macos/build-macos.sh")
+    assert "-X wcd/internal/api.Version=$VERSION" in sh
+    assert '-DWCD_VERSION="$VERSION"' in sh
+    assert "core version mismatch" in sh
+    api_go = read("core/internal/api/api.go")
+    assert "var Version =" in api_go, "api.Version must be ldflags-injectable"
+    main_cpp = read("app/src/main.cpp")
+    assert "WCD_VERSION" in main_cpp
+    cmake = read("app/CMakeLists.txt")
+    assert "WCD_VERSION" in cmake and "VERSION 0.1." not in cmake
+    nsi_text = nsi.decode("utf-8-sig")
+    assert '!define VERSION "0.1.' not in nsi_text, \
+        "NSIS must not silently default to a stale version"
+    fallbacks = set()
+    for src in (api_go, main_cpp, cmake):
+        fallbacks.update(re.findall(r'"(0\.\d+\.\d+)"', src))
+    assert len(fallbacks) == 1, \
+        f"dev fallback versions disagree: {fallbacks}"
+
     print("packaging tools self-tests OK")
     return 0
 

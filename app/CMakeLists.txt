@@ -10,9 +10,17 @@
 #   <程序目录>/ffmpeg/ffmpeg[.exe]
 cmake_minimum_required(VERSION 3.21)
 
-# 版本号与核心 api.Version、main.cpp 的 setApplicationVersion 三处一致。
+# 版本号单一来源：打包脚本传 -DWCD_VERSION=<x.y.z>（与核心
+# -ldflags -X api.Version、NSIS /DVERSION 同值）；未传时用本地
+# 开发兜底。曾三处写死 0.1.0，0.1.2 包安装后仍显示 0.1.0。
+if(NOT DEFINED WCD_VERSION OR WCD_VERSION STREQUAL "")
+    set(WCD_VERSION "0.1.3")
+endif()
+# project(VERSION) 只接受数字点分，预发布后缀（如 0.0.0-ci）剥掉；
+# 完整字符串经 WCD_VERSION 宏进界面标题/关于版本。
+string(REGEX REPLACE "-.*$" "" WCD_VERSION_NUMERIC "${WCD_VERSION}")
 project(WeChatChannelsDownloader
-    VERSION 0.1.0
+    VERSION ${WCD_VERSION_NUMERIC}
     DESCRIPTION "微信视频号下载助手（Qt6 Widgets 界面 + 本地 Go 核心）"
     LANGUAGES CXX)
 
@@ -68,6 +76,9 @@ target_link_libraries(WeChatChannelsDownloader PRIVATE
     Qt6::Widgets
     Qt6::Network
 )
+
+target_compile_definitions(WeChatChannelsDownloader PRIVATE
+    WCD_VERSION="${WCD_VERSION}")
 
 set_target_properties(WeChatChannelsDownloader PROPERTIES
     OUTPUT_NAME "WeChatChannelsDownloader"
