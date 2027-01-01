@@ -1,9 +1,11 @@
 name: release
 # Tag v<x.y.z> -> draft GitHub Release with Windows installer + portable,
-# component manifest and SHA256SUMS. Draft on purpose: a human checks the
-# artifacts (and mirrors to Enzonic/pluwen, TG push once) before publishing.
-# Mac assets join once Mac FFmpeg hashes are pinned in components.lock.json
-# (pending-pin = fail-closed, no Mac asset is produced here).
+# macOS arm64/amd64 zips, component manifest and SHA256SUMS (covering
+# every asset). Draft on purpose: a human checks the artifacts (and
+# mirrors to Enzonic/pluwen, TG push once) before publishing. Mac
+# FFmpeg 9.1 hashes are pinned in components.lock.json (amd64
+# evermeet.cx, arm64 Martin Riedl); aria2c on Mac stays pending-pin
+# and is not bundled (core native segmented download is the fallback).
 #
 # Least privilege (second review 6.1): top level is contents: read; the
 # build job runs read-only and hands artifacts to the separate release
@@ -46,7 +48,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/components
-          key: components-${{ hashFiles('packaging/components.lock.json') }}
+          key: components-windows-amd64-${{ hashFiles('packaging/components.lock.json') }}
       - run: choco install nsis -y --no-progress
       # H-05: never interpolate inputs.* into the script text (script
       # injection via a crafted version string). Pass through env and
@@ -67,22 +69,105 @@ jobs:
       - name: Build
         shell: pwsh
         run: .\packaging\windows\build-windows.ps1 -Version $env:VERSION -QtDir $env:QT_ROOT_DIR -WithAria2
-      - name: Manifest + checksums
-        shell: pwsh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wcd-release-assets-windows
+          path: |
+            dist/WCD-Setup-*.exe
+            dist/WCD-portable-*.zip
+          if-no-files-found: error
+
+  macos:
+    # Real .app bundles for both arches on one Apple Silicon runner:
+    # amd64 is cross-built (Go GOARCH + CMAKE_OSX_ARCHITECTURES=x86_64
+    # against universal Qt); build-macos.sh asserts wcd/UI/ffmpeg/
+    # ffprobe are exactly the target arch (lipo) before zipping.
+    # Unsigned / not notarized (ad-hoc only): first launch needs
+    # right-click -> Open, or xattr -cr on the .app.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version: '1.23' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.*'
+          cache: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/components
+          key: components-macos-${{ matrix.arch }}-${{ hashFiles('packaging/components.lock.json') }}
+      # H-05: version via env + strict validation, never interpolated.
+      - name: Resolve version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          python tools/make_manifest.py --app-version $env:VERSION `
+          v="${INPUT_VERSION:-${GITHUB_REF#refs/tags/v}}"
+          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "invalid version: $v" >&2; exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Build .app zip
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          export QTDIR="$QT_ROOT_DIR"
+          ./packaging/macos/build-macos.sh "$VERSION" "$ARCH"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wcd-release-assets-macos-${{ matrix.arch }}
+          path: |
+            dist/WCD-*-macos-${{ matrix.arch }}.zip
+            dist/stage-macos-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+
+  manifest:
+    # Read-only merge job: collect Windows + macOS assets, generate the
+    # component manifest from the actual files (app assets for every
+    # platform/arch present) and SHA256SUMS covering ALL release
+    # assets, then hand one artifact to the release job.
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: wcd-release-assets-*
+          path: dist
+          merge-multiple: true
+      - name: Manifest + checksums over all assets
+        env:
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "invalid version: $VERSION" >&2; exit 1
+          fi
+          ls -la dist
+          for f in "WCD-Setup-$VERSION.exe" "WCD-portable-$VERSION.zip" \
+              "WCD-$VERSION-macos-arm64.zip" "WCD-$VERSION-macos-amd64.zip"; do
+            [ -f "dist/$f" ] || { echo "release asset missing: $f" >&2; exit 1; }
+          done
+          python3 tools/make_manifest.py --app-version "$VERSION" \
             --asset-dir dist --out dist/components-manifest.json
-          Get-ChildItem dist -File |
-            Where-Object { $_.Name -match '^(WCD-|components-manifest)' } |
-            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
-            Out-File dist/SHA256SUMS.txt -Encoding ascii
-          Get-Content dist/SHA256SUMS.txt
+          cd dist && sha256sum "WCD-Setup-$VERSION.exe" \
+            "WCD-portable-$VERSION.zip" "WCD-$VERSION-macos-arm64.zip" \
+            "WCD-$VERSION-macos-amd64.zip" components-manifest.json \
+            > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wcd-release-assets
           path: |
             dist/WCD-Setup-*.exe
             dist/WCD-portable-*.zip
+            dist/WCD-*-macos-*.zip
             dist/components-manifest.json
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -91,7 +176,7 @@ jobs:
     # The ONLY job with contents: write. It runs no build code and no
     # repository scripts: download the build job's artifacts, verify
     # checksums, create the draft release.
-    needs: windows
+    needs: [windows, manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -113,15 +198,21 @@ jobs:
           files: |
             dist/WCD-Setup-*.exe
             dist/WCD-portable-*.zip
+            dist/WCD-*-macos-*.zip
             dist/components-manifest.json
             dist/SHA256SUMS.txt
           body: |
             草稿，未发布。发布前人工门禁（逐项确认后才可发布）：
-            1. 安装包/便携版在 Windows 真机安装、卸载冒烟通过
-               （代理还原、CA 指纹清除），SHA256SUMS 核对一致。
+            1. 安装包/便携版在 Windows 真机、Mac 双架构包在对应
+               芯片真机安装、卸载冒烟通过（代理还原、CA 指纹
+               清除），SHA256SUMS 核对一致（含 Mac 两件）。
             2. 未做 Authenticode 签名（无证书），Windows 可能弹
-               SmartScreen；Mac 包未出（FFmpeg pending-pin
-               fail-closed，未公证），不得用开发包冒充。
+               SmartScreen。macOS 包未签名未公证（仅 ad-hoc），
+               首次打开须右键→打开，或先
+               xattr -cr /Applications/微信视频号下载助手.app；
+               arm64 为 Apple Silicon、amd64 为 Intel，按芯片选包。
+               Mac 版不随包 aria2c（pending-pin），核心原生分片
+               下载兜底，不得用开发包冒充正式包。
             3. 组件清单/规则发布公钥未钉前清单未签名，应用
                fail-closed 拒绝未签名清单；钉公钥+签名后才启用
                工具内更新，不得用测试密钥冒充。

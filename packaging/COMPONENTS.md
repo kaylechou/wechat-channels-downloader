@@ -35,11 +35,16 @@ FFmpeg 官方只发布源码；二进制取 ffmpeg.org/download.html 链接的�
 | 平台 | 构建源 | 版本 | 状态 |
 |---|---|---|---|
 | Windows amd64 | gyan.dev essentials（官方下载页链接源） | 9.1 | **pinned**，sha256 `b9bbbb3a…d658fd`，2027-01-01 与 gyan.dev 官方 .sha256 端点核对一致 |
-| macOS amd64 | evermeet.cx（官方下载页链接源，Intel 静态） | 9.1 | pending-pin：发版机下载后核对 .sig/公布值再填哈希 |
-| macOS arm64 | osxexperts.net（evermeet 无 arm64 原生） | 9.1 | pending-pin：与页面公布 SHA-256 核对再填 |
+| macOS amd64 | evermeet.cx（官方下载页链接源，Intel 静态） | 9.1 | **pinned**，ffmpeg `9962f7b3…20598a` / ffprobe `fe81b028…73918`，2027-01-01 本机下载核对（大小与哈希前缀与独立公开记录一致） |
+| macOS arm64 | Martin Riedl（ffmpeg.martin-riedl.de，arm64 原生 GPL 构建） | 9.1 | **pinned**，ffmpeg `1f66e9a6…61ae1` / ffprobe `6ef2df5f…dbd`，2027-01-01 与发布者 .sha256 sidecar 逐字一致；原定 osxexperts.net 本机不可达（空回复）改源，evermeet 无 arm64 原生 |
 
-pending-pin 条目 fail-closed：打包脚本与自动更新都拒绝，未钉住的
-Mac 包禁止发布，也不用 Intel 版冒充原生。Aria2c Windows 1.37.0 已
+Mac FFmpeg 的 ffmpeg/ffprobe 是两个独立 zip（清单 `extra_assets`，
+各带钉住哈希，核心安装器逐归档校验后解压到同一组件目录）；zip
+内只有单个二进制、无 LICENSE，GPLv3 全文取 FFmpeg 官方
+COPYING.GPLv3（n9.1）存 `packaging/macos/FFmpeg-LICENSE-GPLv3.txt`，
+构建脚本复制为随包 `ffmpeg/LICENSE`，verify_staging 必需项把关。
+pending-pin 条目 fail-closed：打包脚本与自动更新都拒绝，不用
+Intel 版冒充原生。Aria2c Windows 1.37.0 已
 钉住（官方 ZIP，sha256 `67d01530…9b288`）；Mac 版官方包未核实前
 不提供自动安装，核心原生分片兜底。
 
@@ -50,8 +55,9 @@ Mac 包禁止发布，也不用 Intel 版冒充原生。Aria2c Windows 1.37.0 �
 - FFmpeg：gyan essentials 含 libx264 等 GPL 组件，整体
   GPL-3.0-or-later；随包附 `ffmpeg/LICENSE`（GPL 全文）与
   `components-provenance.json`（来源/版本/哈希）。对应源码：
-  ffmpeg.org 官方源码 + gyan.dev 构建源（Mac 为 evermeet.cx /
-  osxexperts.net），链接汇总在根目录 `NOTICE` 与
+  ffmpeg.org 官方源码 + gyan.dev 构建源（Mac amd64 为
+  evermeet.cx、arm64 为 Martin Riedl），链接汇总在根目录
+  `NOTICE` 与
   `THIRD_PARTY_NOTICES.md`。FFmpeg 以独立进程调用，不链接进
   核心；分发二进制时必须同时提供许可证文本与源码获取方式
   （NOTICE + THIRD_PARTY_NOTICES.md + ffmpeg/LICENSE 随包，

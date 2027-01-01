@@ -86,6 +86,22 @@ type ComponentAsset struct {
 	SmokeArgs []string `json:"smoke_args,omitempty"`
 	// SmokeContains, if set, must appear in the smoke output (version pin).
 	SmokeContains string `json:"smoke_contains,omitempty"`
+	// ExtraAssets are additional archives of the same component for the
+	// same platform/arch (Mac FFmpeg ships ffmpeg and ffprobe as two
+	// separate zips). Each carries its own pinned hash and is
+	// downloaded, verified and extracted into the same component dir;
+	// extract destinations must not collide with the main archive's.
+	ExtraAssets []ComponentExtraAsset `json:"extra_assets,omitempty"`
+}
+
+// ComponentExtraAsset is one additional archive of a ComponentAsset.
+type ComponentExtraAsset struct {
+	URLs     []string          `json:"urls"`
+	SHA256   string            `json:"sha256"`
+	Size     int64             `json:"size_bytes"`
+	MaxBytes int64             `json:"max_bytes,omitempty"`
+	Archive  string            `json:"archive"` // zip | raw
+	Extract  map[string]string `json:"extract"`
 }
 
 // Component is one row of the component-packages page.
@@ -260,6 +276,52 @@ func (a *ComponentAsset) Validate() error {
 	for member, dest := range a.Extract {
 		if !validExtractPath(member) || !validExtractPath(dest) {
 			return fmt.Errorf("提取路径非法: %q -> %q", member, dest)
+		}
+		if dests[dest] {
+			return fmt.Errorf("提取目标重复: %q", dest)
+		}
+		dests[dest] = true
+	}
+	if len(a.ExtraAssets) > 8 {
+		return fmt.Errorf("资产 %s/%s 附加归档过多", a.Platform, a.Arch)
+	}
+	for i := range a.ExtraAssets {
+		if err := a.ExtraAssets[i].validate(a.Platform, a.Arch, dests); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ComponentExtraAsset) validate(platform, arch string, dests map[string]bool) error {
+	if len(e.URLs) == 0 || len(e.URLs) > 8 {
+		return fmt.Errorf("附加归档 %s/%s 下载地址数量非法", platform, arch)
+	}
+	for _, u := range e.URLs {
+		if err := validateHTTPSURL(u); err != nil {
+			return fmt.Errorf("附加归档地址必须是公网 https: %q", u)
+		}
+	}
+	if !IsSHA256Hex(e.SHA256) {
+		return fmt.Errorf("附加归档 %s/%s sha256 未钉住（拒绝自动安装）", platform, arch)
+	}
+	if e.Size < 0 || e.MaxBytes < 0 || e.MaxBytes > HardMaxBytes || e.Size > HardMaxBytes {
+		return fmt.Errorf("附加归档大小非法")
+	}
+	if e.MaxBytes > 0 && e.Size > e.MaxBytes {
+		return fmt.Errorf("附加归档大小超过上限")
+	}
+	switch e.Archive {
+	case "zip", "raw":
+	default:
+		return fmt.Errorf("不支持的附加归档类型 %q", e.Archive)
+	}
+	if len(e.Extract) == 0 || len(e.Extract) > 512 {
+		return fmt.Errorf("附加归档 %s/%s 提取清单数量非法", platform, arch)
+	}
+	for member, dest := range e.Extract {
+		if !validExtractPath(member) || !validExtractPath(dest) {
+			return fmt.Errorf("附加归档提取路径非法: %q -> %q", member, dest)
 		}
 		if dests[dest] {
 			return fmt.Errorf("提取目标重复: %q", dest)

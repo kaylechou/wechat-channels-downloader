@@ -24,8 +24,10 @@
   （rules.PinnedPublicKey）与组件清单公钥（update.PinnedManifestPubKey）
   均为空，须离线生成、私钥不进仓库、公钥钉入代码后才启用外置规则
   热更新与清单强制验签；此前外置规则一律拒绝、用内置规则。
-- Mac FFmpeg pending-pin = fail-closed：evermeet/osxexperts 两架构
-  哈希未在发版机核对钉入前，Mac 包禁止发布，不用 Intel 版冒充原生。
+- Mac FFmpeg 双架构哈希已钉住（2027-01-01）：amd64 evermeet.cx、
+  arm64 Martin Riedl（原定 osxexperts.net 不可达改源），不用 Intel
+  版冒充原生；Mac aria2c 保持 pending-pin = fail-closed 不随包，
+  核心原生分片下载兜底。Mac 包未签名未公证，先问再发。
 - 许可证口径（2027-01-01 docx 审计整合，M-07）：本项目暂定专有/
   保留所有权利（根目录 LICENSE），**开源许可证待用户确认**——用户
   未决定前不得擅自 MIT/GPL 授权本项目；如需改开源由用户定后再换
@@ -49,8 +51,8 @@
    还原代理/信任/engineConfig）、系统代理+证书信任弹窗与杀毒反应。
 2. 微信 4.2 真实捕获：当前账号网页还是 LiteApp 路径、网页路径能否
    稳定捕获详情；LiteApp 域名/结构/证书绑定，不通验兼容模式全流程。
-3. Mac 真机：Qt 构建运行、.app 启动（右键打开）、证书/代理 macOS 路径；
-   先钉 Mac FFmpeg 双架构哈希（pending-pin）才允许出 Mac 包。
+3. Mac 真机：双架构包在对应芯片启动（右键打开/Gatekeeper）、
+   证书/代理 macOS 路径、微信捕获（哈希已钉，CI 真构建验证）。
 4. 离线生成规则/组件清单签名密钥，公钥钉入代码并签发首份规则与清单；
    未钉前保持 fail-closed，不得用测试密钥冒充发布密钥。
 5. 仓库建远程后 CI/Release 工作流在 GitHub 真跑一遍（此前从未真跑）；

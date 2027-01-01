@@ -39,8 +39,9 @@ README「合规与风险」一节，不属于漏洞报告。
 ## 发布包真实性（签名现状，如实标注）
 
 - 当前发布包**未做 Authenticode 签名**（Windows 可能弹
-  SmartScreen）、Mac 包未做 Developer ID 签名/公证且因
-  FFmpeg 哈希 pending-pin 暂不发布；规则/组件清单的 Ed25519
+  SmartScreen）、Mac 包未做 Developer ID 签名/公证（仅 ad-hoc，
+  首次右键打开或 xattr -cr；FFmpeg 双架构哈希已钉住）；规则/
+  组件清单的 Ed25519
   发布公钥未钉，应用对未签名清单 fail-closed 拒绝。以上均
   为发版门禁，未完成前不宣称已签名/已公证。
 - 下载后请核对 Release 附带的 SHA256SUMS.txt（与资产同页

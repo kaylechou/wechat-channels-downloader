@@ -16,8 +16,8 @@
 | 组件 | 版本（钉住） | 形式 | 许可证 | 官方来源 | 源码获取 |
 |---|---|---|---|---|---|
 | FFmpeg / FFprobe（Windows） | 9.1 essentials | 官方构建原版二进制，独立进程调用，不链接、不修改 | GPL-3.0-or-later（含 libx264 等 GPL 组件，整体按 GPL 分发） | gyan.dev（ffmpeg.org 下载页链接的 Windows 构建源） | https://ffmpeg.org/download.html ；构建源 https://www.gyan.dev/ffmpeg/builds/ |
-| FFmpeg / FFprobe（macOS amd64） | 9.1，**pending-pin 未钉哈希、禁止随包发布** | 同上（钉住后） | GPL-3.0-or-later | evermeet.cx（ffmpeg.org 下载页链接源） | https://ffmpeg.org/download.html ；https://evermeet.cx/ffmpeg/ |
-| FFmpeg / FFprobe（macOS arm64） | 9.1，**pending-pin 未钉哈希、禁止随包发布** | 同上（钉住后） | GPL-3.0-or-later | osxexperts.net | https://ffmpeg.org/download.html ；https://www.osxexperts.net/ |
+| FFmpeg / FFprobe（macOS amd64） | 9.1，哈希已钉住（见 components.lock.json） | 官方构建原版二进制，独立进程调用，不链接、不修改；zip 无 LICENSE，GPLv3 全文由 packaging/macos/FFmpeg-LICENSE-GPLv3.txt 随包补齐 | GPL-3.0-or-later | evermeet.cx（ffmpeg.org 下载页链接源） | https://ffmpeg.org/download.html ；https://evermeet.cx/ffmpeg/ |
+| FFmpeg / FFprobe（macOS arm64） | 9.1，哈希已钉住（见 components.lock.json） | 同上（arm64 原生 GPL 构建，含 libmp3lame） | GPL-3.0-or-later | Martin Riedl FFmpeg Builds（原定 osxexperts.net 不可达改源） | https://ffmpeg.org/download.html ；https://ffmpeg.martin-riedl.de/ |
 | aria2（aria2c，可选） | 1.37.0（Windows 已钉；macOS pending-pin 不提供） | 官方 Release 原版二进制，独立进程调用 | GPL-2.0-or-later | aria2 官方 GitHub Release | https://github.com/aria2/aria2 |
 | Qt 6（Widgets / Network 运行时） | 6.8.*（CI 构建）；随包版本以 provenance 为准 | 动态链接，随包部署运行库 DLL/框架，未修改 Qt 本身 | LGPL-3.0-or-later | Qt 官方开源发行 | https://www.qt.io/download-open-source |
 | Go 标准库 | go.mod 声明 1.23（构建工具链以 CI 为准） | 编译进核心二进制；核心零外部 Go 依赖 | BSD-3-Clause | Go 官方 | https://go.dev/ |

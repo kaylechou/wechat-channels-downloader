@@ -53,6 +53,11 @@ func InstallComponent(ctx context.Context, comp *Component, asset *ComponentAsse
 	if asset.Archive != "zip" && asset.Archive != "raw" {
 		return nil, fmt.Errorf("归档类型 %s 暂不支持工具内安装（打包脚本处理）", asset.Archive)
 	}
+	for i := range asset.ExtraAssets {
+		if a := asset.ExtraAssets[i].Archive; a != "zip" && a != "raw" {
+			return nil, fmt.Errorf("附加归档类型 %s 暂不支持工具内安装（打包脚本处理）", a)
+		}
+	}
 	if err := os.MkdirAll(installRoot, 0o755); err != nil {
 		return nil, err
 	}
@@ -62,30 +67,52 @@ func InstallComponent(ctx context.Context, comp *Component, asset *ComponentAsse
 	}
 	defer os.RemoveAll(work)
 
-	archivePath := filepath.Join(work, "archive")
-	maxBytes := asset.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
+	// Main archive plus any extra archives (Mac FFmpeg: ffmpeg and
+	// ffprobe are separate zips). Every archive is hash-verified
+	// before its bytes are unpacked; all extract into one stage dir,
+	// and Validate has already rejected colliding destinations.
+	type archiveSpec struct {
+		urls     []string
+		sha256   string
+		maxBytes int64
+		archive  string
+		extract  map[string]string
 	}
-	if err := DownloadVerified(ctx, asset.URLs, archivePath, asset.SHA256, maxBytes); err != nil {
-		return nil, err
+	specs := []archiveSpec{{asset.URLs, asset.SHA256, asset.MaxBytes,
+		asset.Archive, asset.Extract}}
+	for i := range asset.ExtraAssets {
+		e := &asset.ExtraAssets[i]
+		specs = append(specs, archiveSpec{e.URLs, e.SHA256, e.MaxBytes,
+			e.Archive, e.Extract})
 	}
-
-	// Hash verified above; only now may bytes be unpacked or executed.
 	stage := filepath.Join(work, "stage")
 	if err := os.MkdirAll(stage, 0o755); err != nil {
 		return nil, err
 	}
 	var files []string
-	switch asset.Archive {
-	case "zip":
-		files, err = extractZipAllowlist(archivePath, stage, asset.Extract)
-	case "raw":
-		files, err = installRaw(archivePath, stage, asset.Extract)
+	for i, spec := range specs {
+		archivePath := filepath.Join(work, fmt.Sprintf("archive-%d", i))
+		maxBytes := spec.maxBytes
+		if maxBytes <= 0 {
+			maxBytes = DefaultMaxBytes
+		}
+		if err := DownloadVerified(ctx, spec.urls, archivePath, spec.sha256, maxBytes); err != nil {
+			return nil, err
+		}
+		// Hash verified above; only now may bytes be unpacked.
+		var got []string
+		switch spec.archive {
+		case "zip":
+			got, err = extractZipAllowlist(archivePath, stage, spec.extract)
+		case "raw":
+			got, err = installRaw(archivePath, stage, spec.extract)
+		}
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, got...)
 	}
-	if err != nil {
-		return nil, err
-	}
+	sort.Strings(files)
 
 	smokeOut := ""
 	if len(asset.SmokeArgs) > 0 {

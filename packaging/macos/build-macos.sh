@@ -5,12 +5,15 @@
 #   xattr -cr /Applications/微信视频号下载助手.app
 #
 # Prerequisites: Go 1.23+, Qt 6 with macdeployqt, CMake, Python 3.
-# Usage: ./build-macos.sh <version> [arm64|amd64] [--skip-qt]
-# FFmpeg for both Mac arches is pending-pin in components.lock.json;
-# this script fails closed at the fetch step until hashes are pinned
-# (see packaging/COMPONENTS.md). Core+Qt compile can still be checked
-# with --skip-ffmpeg-dev, which produces a clearly-marked dev bundle
-# that must not be released.
+# Usage: ./build-macos.sh <version> [arm64|amd64] [--skip-ffmpeg-dev]
+# FFmpeg 9.1 for both Mac arches is pinned in components.lock.json
+# (amd64 evermeet.cx, arm64 Martin Riedl; see packaging/COMPONENTS.md)
+# and fetched fail-closed by hash. The Mac zips carry no LICENSE, so
+# the GPLv3 text in packaging/macos/FFmpeg-LICENSE-GPLv3.txt is copied
+# to Contents/MacOS/ffmpeg/LICENSE. --skip-ffmpeg-dev produces a
+# clearly-marked dev bundle without ffmpeg that must not be released.
+# Deployment target is macOS 12.0 (Qt 6.8 floor; arm64 FFmpeg minos
+# is 12.0, amd64 FFmpeg minos is 10.13).
 set -euo pipefail
 
 VERSION="${1:?usage: build-macos.sh <version> [arm64|amd64]}"
@@ -32,6 +35,10 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST="$ROOT/dist"
 APP="$DIST/微信视频号下载助手.app"
 MACOS_DIR="$APP/Contents/MacOS"
+export MACOSX_DEPLOYMENT_TARGET=12.0
+# Fresh bundle every build: merging over a previous arch's bundle
+# could leave a wrong-arch ffmpeg/core behind.
+rm -rf "$APP"
 mkdir -p "$DIST" "$MACOS_DIR"
 
 # 1) Go core -> Contents/MacOS/wcd
@@ -53,6 +60,7 @@ fi
 #    Qt frameworks + platform plugin inside the bundle.
 BUILD="$DIST/qt-build-macos-$ARCH"
 cmake -S "$ROOT/app" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
   -DWCD_VERSION="$VERSION" \
   ${QTDIR:+-DCMAKE_PREFIX_PATH="$QTDIR"} \
   -DCMAKE_OSX_ARCHITECTURES="$([ "$ARCH" = arm64 ] && echo arm64 || echo x86_64)"
@@ -65,7 +73,7 @@ cp -R "$BUILT_APP/Contents/." "$APP/Contents/"
 MACDEPLOYQT="${QTDIR:+$QTDIR/bin/}macdeployqt"
 "$MACDEPLOYQT" "$APP" -always-overwrite
 
-# 3) Pinned FFmpeg (fail-closed until Mac hashes are pinned).
+# 3) Pinned FFmpeg (hash-verified, fail-closed on mismatch).
 if [ "$SKIP_FFMPEG_DEV" = 1 ]; then
   echo "WARNING: --skip-ffmpeg-dev: bundle has NO ffmpeg, dev only, do not release" >&2
   mkdir -p "$MACOS_DIR/ffmpeg"
@@ -75,15 +83,34 @@ else
   python3 "$ROOT/tools/fetch_components.py" --platform darwin --arch "$ARCH" \
     --staging "$MACOS_DIR"
 fi
+# GPL随包: Mac FFmpeg zips contain only the binary, no LICENSE.
+cp "$ROOT/packaging/macos/FFmpeg-LICENSE-GPLv3.txt" "$MACOS_DIR/ffmpeg/LICENSE"
 
 # 4) Rules.
 mkdir -p "$MACOS_DIR/rules"
 cp "$ROOT/rules/channels-rules.json" "$MACOS_DIR/rules/"
-# Licence / third-party notices ship with the app (FFmpeg GPL text is in
-# ffmpeg/LICENSE, fetched with the component).
+# Licence / third-party notices ship with the app (FFmpeg GPL text is
+# ffmpeg/LICENSE, copied above from packaging/macos/).
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$MACOS_DIR/"
 
-# 5) Verify + ad-hoc sign (unsigned distribution; ad-hoc keeps Gatekeeper
+# 5) Architecture assertions: every shipped executable must be exactly
+#    the target arch (amd64 = x86_64). A wrong-arch ffmpeg/core/UI
+#    fails the build here, never ships silently.
+WANT_ARCH="$([ "$ARCH" = arm64 ] && echo arm64 || echo x86_64)"
+assert_arch() {
+  got="$(lipo -archs "$1")"
+  [ "$got" = "$WANT_ARCH" ] || {
+    echo "arch mismatch: $1 is '$got', expected '$WANT_ARCH'" >&2; exit 1; }
+  echo "arch OK: $1 ($got)"
+}
+assert_arch "$MACOS_DIR/wcd"
+assert_arch "$MACOS_DIR/WeChatChannelsDownloader"
+if [ "$SKIP_FFMPEG_DEV" = 0 ]; then
+  assert_arch "$MACOS_DIR/ffmpeg/ffmpeg"
+  assert_arch "$MACOS_DIR/ffmpeg/ffprobe"
+fi
+
+# 6) Verify + ad-hoc sign (unsigned distribution; ad-hoc keeps Gatekeeper
 #    behaviour predictable for right-click-open, it is not Developer ID).
 if [ "$SKIP_FFMPEG_DEV" = 0 ]; then
   python3 "$ROOT/tools/verify_staging.py" --platform darwin --staging "$APP" \
@@ -92,7 +119,7 @@ fi
 codesign --force --deep --sign - "$APP" || \
   echo "WARNING: ad-hoc codesign failed; bundle is unsigned" >&2
 
-# 6) Zip with ditto (preserves bundle structure/symlinks).
+# 7) Zip with ditto (preserves bundle structure/symlinks).
 OUT="$DIST/WCD-$VERSION-macos-$ARCH.zip"
 rm -f "$OUT"
 ditto -c -k --keepParent "$APP" "$OUT"

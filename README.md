@@ -19,25 +19,30 @@
 > - 安全问题报告见 SECURITY.md。界面首次启动会弹出同样的使用须知。
 
 ## 当前版本
-0.1.4（已发版，真机验收中）：Go 核心 + Qt6 界面已贯通（界面 QProcess 拉起
+0.1.5（未发版，借鉴 res-downloader 可用项：任务中心暂停/继续/取消/
+重试+持久历史、封面缩略图+详情、搜索/多选、媒体多连接分片、文件名
+模板、音频格式 m4a/mp3/wav/flac、元数据写入；插件/多站点/HLS 不做。
+待用户确认后打包发布）／0.1.4（已发版，真机验收中）：Go 核心 + Qt6 界面已贯通（界面 QProcess 拉起
 随包核心、token 经 stdin、状态灯字段对齐、捕获时装信任+设系统代理、
 停/关窗/卸载还原）。2027-01-01 全套审计的 P0/P1 已分三路修复：核心安全
 （代理/下载 SSRF 防护、规则签名 fail-closed、解密/续传/repair 防毁文件、
 超时与并发）、Qt 贯通、打包与 FFmpeg 官方组件（见 CHANGELOG.md）。
 组件用官方构建原版、工具内可更新（FFmpeg/Aria2c/规则/应用，清单哈希
 信任锚、校验后冒烟、原子替换、失败回滚，见 packaging/COMPONENTS.md）。
-未验：Windows/Mac 真机、微信 4.2 网页/LiteApp 双路径真实捕获、NSIS
-真打包安装卸载、Qt Win/Mac 构建运行；规则/清单发布公钥未钉（fail-closed，
-外置规则暂拒绝、用内置规则）、Mac FFmpeg 哈希 pending-pin（Mac 包
-fail-closed 禁止发布）。详见 DECISIONS.md 发版前待办。
+Mac 包已同步（FFmpeg 9.1 双架构哈希钉住：amd64 evermeet.cx、
+arm64 Martin Riedl，GPL 全文随包；未签名未公证，首次右键打开或
+xattr -cr；Mac aria2c 保持 pending-pin 不随包）。未验：Windows/Mac
+真机（Gatekeeper/微信捕获）、微信 4.2 网页/LiteApp 双路径真实捕获、
+NSIS 真打包安装卸载；规则/清单发布公钥未钉（fail-closed，外置规则
+暂拒绝、用内置规则）。详见 DECISIONS.md 发版前待办。
 
 第二份架构建议（P0→P3 路线图）整合中：P0 阻断修复已随第一份
 22 项审计落地；P1 合规文档已补、事务化状态机/崩溃自恢复未做；
 P2 Qt 拆分/Go 接口化/通信契约未做；P3 本轮补 CI 供应链门禁
 （workflow 顶层只读权限、release 独立 job 才写、Dependabot、
 govulncheck/ruff 静态门禁、Linux -race、Win/Mac 安装卸载冒烟
-job 骨架），但冒烟 job 尚未真跑，Authenticode/公证（无证书）、
-可复现构建、Mac 哈希钉住仍未做。逐项状态与退出门禁见
+job），但冒烟 job 真跑结果以 CI 为准，Authenticode/公证（无
+证书）、可复现构建仍未做。逐项状态与退出门禁见
 ARCHITECTURE.md，不把路线图当已完成。
 
 ## 原理
@@ -52,7 +57,10 @@ ARCHITECTURE.md，不把路线图当已完成。
 Windows 安装包（NSIS，当前用户安装、无需管理员）：安装向导有路径
 选择页，默认 `%LOCALAPPDATA%\Programs\WeChatChannelsDownloader`，
 可浏览改到其它盘/文件夹，升级记住上次路径；桌面与开始菜单快捷
-方式带应用图标。便携版解压即用。macOS 拖 .app 到「应用程序」。
+方式带应用图标。便携版解压即用。macOS 按芯片选包（arm64 为
+Apple Silicon、amd64 为 Intel），拖 .app 到「应用程序」；未签名
+未公证，首次打开须右键→打开，或先
+`xattr -cr /Applications/微信视频号下载助手.app`。
 下载路径在界面「下载路径设置」里分三行各自设置：视频下载路径、
 音频下载路径、图片（封面）下载路径（各带「浏览…」），自动保存；
 默认分别为 `~/Videos/视频号`、`~/Music/视频号`、

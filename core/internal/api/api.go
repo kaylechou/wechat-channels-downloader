@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -52,7 +53,7 @@ import (
 // below is only the local-dev fallback. It was a const 0.1.0 through
 // the 0.1.2 package, so the installed app reported 0.1.0 (user device
 // screenshot 2027-01-01) and update checks always saw a newer release.
-var Version = "0.1.4"
+var Version = "0.1.5"
 
 // BuildID identifies the exact build (injected at release build time via
 // -ldflags -X wcd/internal/api.BuildID=<id>); "dev" for local builds.
@@ -151,6 +152,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/detect", s.wrap(http.MethodGet, s.handleDetect))
 	mux.HandleFunc("/api/captures", s.wrap(http.MethodGet, s.handleCaptures))
 	mux.HandleFunc("/api/tasks", s.wrap(http.MethodGet, s.handleTasks))
+	mux.HandleFunc("/api/tasks/", s.handleTaskAction)       // POST pause|resume|cancel|retry, DELETE record
+	mux.HandleFunc("/api/captures/", s.handleCaptureAction) // DELETE record
 	mux.HandleFunc("/api/download", s.wrap(http.MethodPost, s.handleDownload))
 	mux.HandleFunc("/api/proxy/start", s.wrap(http.MethodPost, s.handleProxyStart))
 	mux.HandleFunc("/api/proxy/stop", s.wrap(http.MethodPost, s.handleProxyStop))
@@ -971,23 +974,28 @@ func (s *Server) handleCaptures(w http.ResponseWriter, r *http.Request) {
 }
 
 type taskView struct {
-	ID             string    `json:"id"`
-	Title          string    `json:"title"`
-	Mode           string    `json:"mode"`
-	Status         string    `json:"status"`
-	Progress       float64   `json:"progress"`
-	SpeedBps       float64   `json:"speed_bps"`        // 0 = unknown/not downloading
-	ProgressPerSec float64   `json:"progress_per_sec"` // fallback when size unknown
-	Error          string    `json:"error,omitempty"`  // failure reason
-	OutFiles       []string  `json:"out_files,omitempty"`
-	OutputPath     string    `json:"output_path,omitempty"` // first artifact
-	SaveDir        string    `json:"save_dir,omitempty"`
-	VideoDir       string    `json:"video_dir,omitempty"`
-	AudioDir       string    `json:"audio_dir,omitempty"`
-	ImageDir       string    `json:"image_dir,omitempty"`
-	Quality        string    `json:"quality,omitempty"`
-	QualityApplied string    `json:"quality_applied,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	Title           string    `json:"title"`
+	Mode            string    `json:"mode"`
+	Status          string    `json:"status"`
+	Progress        float64   `json:"progress"`
+	SpeedBps        float64   `json:"speed_bps"`        // 0 = unknown/not downloading
+	ProgressPerSec  float64   `json:"progress_per_sec"` // fallback when size unknown
+	Error           string    `json:"error,omitempty"`  // failure reason
+	OutFiles        []string  `json:"out_files,omitempty"`
+	OutputPath      string    `json:"output_path,omitempty"` // first artifact
+	SaveDir         string    `json:"save_dir,omitempty"`
+	VideoDir        string    `json:"video_dir,omitempty"`
+	AudioDir        string    `json:"audio_dir,omitempty"`
+	ImageDir        string    `json:"image_dir,omitempty"`
+	Quality         string    `json:"quality,omitempty"`
+	QualityApplied  string    `json:"quality_applied,omitempty"`
+	Author          string    `json:"author,omitempty"`
+	CoverURL        string    `json:"cover_url,omitempty"`
+	DownloadedBytes int64     `json:"downloaded_bytes,omitempty"`
+	TotalBytes      int64     `json:"total_bytes,omitempty"`
+	Warning         string    `json:"warning,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // managerFor returns the (immutable-dir) manager for a save dir, creating it
@@ -1010,6 +1018,7 @@ func (s *Server) managerForDirs(dirs download.Dirs) *download.Manager {
 		dd := s.Downloads.ResolvedDirs()
 		defKey := dd.Video + "\x00" + dd.Audio + "\x00" + dd.Image
 		if _, ok := s.managers[defKey]; !ok {
+			s.attachHistory(s.Downloads, defKey)
 			s.managers[defKey] = s.Downloads
 			s.managerOrder = append(s.managerOrder, defKey)
 		}
@@ -1045,6 +1054,7 @@ func (s *Server) managerForDirs(dirs download.Dirs) *download.Manager {
 		}
 	}
 	m := download.NewManagerDirs(dirs, s.FFmpeg)
+	s.attachHistory(m, dir)
 	s.managers[dir] = m
 	s.managerOrder = append(s.managerOrder, dir)
 	return m
@@ -1088,6 +1098,7 @@ func (s *Server) allManagers() []struct {
 		dd := s.Downloads.ResolvedDirs()
 		defKey := dd.Video + "\x00" + dd.Audio + "\x00" + dd.Image
 		if _, ok := s.managers[defKey]; !ok {
+			s.attachHistory(s.Downloads, defKey)
 			s.managers[defKey] = s.Downloads
 			s.managerOrder = append([]string{defKey}, s.managerOrder...)
 		}
@@ -1123,6 +1134,9 @@ func (s *Server) taskViews() []taskView {
 			v := taskView{
 				ID: id, Title: t.Title, Mode: string(t.Mode), Status: t.Status,
 				Progress: t.Progress, Error: t.Error, CreatedAt: t.CreatedAt,
+				Author: t.Author, CoverURL: t.CoverURL,
+				DownloadedBytes: t.DownloadedBytes, TotalBytes: t.TotalBytes,
+				Warning:  t.Warning,
 				SaveDir:  entry.mgr.ResolvedDirs().Video,
 				VideoDir: entry.mgr.ResolvedDirs().Video,
 				AudioDir: entry.mgr.ResolvedDirs().Audio,
@@ -1463,6 +1477,11 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		AudioDir  string        `json:"audio_dir"`
 		ImageDir  string        `json:"image_dir"`
 		Quality   string        `json:"quality"`
+		// 0.1.5 task-centre options (all optional, old clients omit).
+		NameTemplate  string `json:"name_template"`
+		AudioFormat   string `json:"audio_format"`
+		WriteMetadata bool   `json:"write_metadata"`
+		Connections   int    `json:"connections"`
 	}
 	if !decodeBody(w, r, &body, false) {
 		return
@@ -1541,7 +1560,21 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	t := mgr.Enqueue(context.Background(), item, body.Mode)
+	switch strings.ToLower(strings.TrimSpace(body.AudioFormat)) {
+	case "", "m4a", "mp3", "wav", "flac":
+	default:
+		writeError(w, http.StatusBadRequest, "audio_format 必须是 m4a/mp3/wav/flac")
+		return
+	}
+	if body.Connections < 0 || body.Connections > 16 {
+		writeError(w, http.StatusBadRequest, "connections 必须在 0-16 之间")
+		return
+	}
+	t := mgr.EnqueueWithOptions(context.Background(), item, body.Mode, download.Options{
+		NameTemplate: body.NameTemplate, AudioFormat: body.AudioFormat,
+		WriteMetadata: body.WriteMetadata, Connections: body.Connections,
+		QualityLabel: applied,
+	})
 	apiID := t.ID // immutable after Enqueue; status fields are read via Tasks()
 	if mgrIndex > 0 {
 		apiID = fmt.Sprintf("%s@%d", t.ID, mgrIndex)
@@ -1566,6 +1599,125 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		"save_dir": saveDir, "video_dir": dirs.Video, "audio_dir": dirs.Audio, "image_dir": dirs.Image,
 		"quality": body.Quality, "quality_applied": applied,
 	})
+}
+
+// ---- task centre actions (0.1.5) ----
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// attachHistory enables per-manager persistent task history. The file
+// name is keyed by the dir triple so managers never share a history
+// file (task ids repeat across managers). Caller may hold s.mu; the
+// manager lock is independent and history load is local file IO.
+func (s *Server) attachHistory(m *download.Manager, key string) {
+	if m == nil || m.HistoryPath != "" {
+		return
+	}
+	dd := s.dataDir()
+	if dd == "" {
+		return
+	}
+	sum := sha256Hex(key)
+	_ = m.SetHistoryPath(filepath.Join(dd, "task-history-"+sum[:12]+".json"))
+}
+
+func taskExists(mgr *download.Manager, local string) bool {
+	for _, t := range mgr.Tasks() {
+		if t.ID == local {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveTaskID maps an API task id ("t3" or "t3@2") to its manager
+// and local id, matching taskViews ordering.
+func (s *Server) resolveTaskID(apiID string) (*download.Manager, string, bool) {
+	local := apiID
+	idx := 0
+	if at := strings.LastIndex(apiID, "@"); at > 0 {
+		n, err := strconv.Atoi(apiID[at+1:])
+		if err != nil || n < 0 {
+			return nil, "", false
+		}
+		local, idx = apiID[:at], n
+	}
+	managers := s.allManagers()
+	if idx >= len(managers) {
+		return nil, "", false
+	}
+	return managers[idx].mgr, local, true
+}
+
+func (s *Server) handleTaskAction(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/tasks/")
+	parts := strings.Split(rest, "/")
+	// DELETE /api/tasks/{id}
+	if r.Method == http.MethodDelete && len(parts) == 1 && parts[0] != "" {
+		s.wrap(http.MethodDelete, func(w http.ResponseWriter, r *http.Request) {
+			mgr, local, ok := s.resolveTaskID(parts[0])
+			if !ok || !taskExists(mgr, local) {
+				writeError(w, http.StatusNotFound, "任务不存在: "+parts[0])
+				return
+			}
+			if err := mgr.Delete(local); err != nil {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version, "id": parts[0], "deleted": true})
+		})(w, r)
+		return
+	}
+	// POST /api/tasks/{id}/{pause|resume|cancel|retry}
+	if r.Method == http.MethodPost && len(parts) == 2 {
+		action := parts[1]
+		s.wrap(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+			mgr, local, ok := s.resolveTaskID(parts[0])
+			if !ok || !taskExists(mgr, local) {
+				writeError(w, http.StatusNotFound, "任务不存在: "+parts[0])
+				return
+			}
+			var err error
+			switch action {
+			case "pause":
+				err = mgr.Pause(local)
+			case "resume":
+				err = mgr.Resume(local)
+			case "cancel":
+				err = mgr.Cancel(local)
+			case "retry":
+				err = mgr.Retry(local)
+			default:
+				writeError(w, http.StatusNotFound, "未知任务操作: "+action)
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version, "id": parts[0], "action": action})
+		})(w, r)
+		return
+	}
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleCaptureAction(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/captures/")
+	if r.Method != http.MethodDelete || id == "" || strings.Contains(id, "/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	s.wrap(http.MethodDelete, func(w http.ResponseWriter, r *http.Request) {
+		if s.Store == nil || !s.Store.Delete(id) {
+			writeError(w, http.StatusNotFound, "capture not found: "+id)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version, "id": id, "deleted": true})
+	})(w, r)
 }
 
 // ---- diag / update: real files, failures never reported as success ----

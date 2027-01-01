@@ -41,6 +41,9 @@ public:
     void getJson(const QString &path, JsonCallback callback, int timeoutMs = 10000);
     void postJson(const QString &path, const QJsonObject &body, JsonCallback callback,
                   int timeoutMs = 10000);
+    // DELETE 无请求体（删任务记录 / 删捕获记录）；同样带 token 头，
+    // 不发 Origin，核心的浏览器防护口径与 POST 一致。
+    void deleteJson(const QString &path, JsonCallback callback, int timeoutMs = 10000);
 
 private:
     QNetworkAccessManager *m_nam = nullptr;

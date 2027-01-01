@@ -49,6 +49,8 @@ void LocalApiClient::sendRequest(const QString &method, const QString &path,
     if (method == QStringLiteral("POST")) {
         request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
         reply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    } else if (method == QStringLiteral("DELETE")) {
+        reply = m_nam->deleteResource(request); // 无请求体，不设 Content-Type
     } else {
         reply = m_nam->get(request);
     }
@@ -124,6 +126,11 @@ void LocalApiClient::postJson(const QString &path, const QJsonObject &body,
                               JsonCallback callback, int timeoutMs)
 {
     sendRequest(QStringLiteral("POST"), path, body, std::move(callback), timeoutMs);
+}
+
+void LocalApiClient::deleteJson(const QString &path, JsonCallback callback, int timeoutMs)
+{
+    sendRequest(QStringLiteral("DELETE"), path, QJsonObject(), std::move(callback), timeoutMs);
 }
 
 } // namespace wcd

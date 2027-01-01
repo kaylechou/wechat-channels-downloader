@@ -417,6 +417,23 @@ func (s *Store) Get(id string) (Item, bool) {
 	return s.items[idx], true
 }
 
+// Delete removes one capture by id (UI delete-record). Returns false
+// when the id is unknown.
+func (s *Store) Delete(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.byID[id]
+	if !ok {
+		return false
+	}
+	s.items = append(s.items[:idx], s.items[idx+1:]...)
+	s.byID = make(map[string]int, len(s.items))
+	for i, it := range s.items {
+		s.byID[it.ID] = i
+	}
+	return true
+}
+
 // Subscribe returns a channel, or nil when the subscriber cap is reached.
 func (s *Store) Subscribe() <-chan Item {
 	s.mu.Lock()

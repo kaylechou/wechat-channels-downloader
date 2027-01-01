@@ -53,14 +53,21 @@ const (
 )
 
 type Task struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Mode      Mode      `json:"mode"`
-	Status    string    `json:"status"` // queued|downloading|decrypting|extracting|done|failed
-	Progress  float64   `json:"progress"`
-	OutFiles  []string  `json:"out_files,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID       string  `json:"id"`
+	Title    string  `json:"title"`
+	Author   string  `json:"author,omitempty"`
+	CoverURL string  `json:"cover_url,omitempty"`
+	Mode     Mode    `json:"mode"`
+	Status   string  `json:"status"` // queued|downloading|decrypting|extracting|paused|cancelled|done|failed
+	Progress float64 `json:"progress"`
+	// DownloadedBytes/TotalBytes are the media transfer counters
+	// (0 = unknown); speed is derived by the API layer from polls.
+	DownloadedBytes int64     `json:"downloaded_bytes,omitempty"`
+	TotalBytes      int64     `json:"total_bytes,omitempty"`
+	OutFiles        []string  `json:"out_files,omitempty"`
+	Error           string    `json:"error,omitempty"`
+	Warning         string    `json:"warning,omitempty"` // non-fatal (e.g. metadata)
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // DefaultAllowedHosts are the CDN roots media/cover URLs may live under.
@@ -92,7 +99,12 @@ type Manager struct {
 	// unbounded number of queued goroutines.
 	MaxQueued int
 
+	// HistoryPath, when set via SetHistoryPath, persists task history
+	// (0600) so pause/retry survive restarts. Empty = memory only.
+	HistoryPath string
+
 	allowInsecureHTTP bool // tests only
+	ctl               map[string]*taskControl
 
 	mu            sync.Mutex
 	tasks         []*Task
@@ -232,6 +244,13 @@ func (m *Manager) Tasks() []Task {
 
 // Enqueue starts an async download+decrypt (+audio) task.
 func (m *Manager) Enqueue(ctx context.Context, item capture.Item, mode Mode) *Task {
+	return m.EnqueueWithOptions(ctx, item, mode, Options{})
+}
+
+// EnqueueWithOptions is Enqueue with per-task UI choices (template,
+// audio format, metadata, connections).
+func (m *Manager) EnqueueWithOptions(ctx context.Context, item capture.Item, mode Mode, opts Options) *Task {
+	opts = opts.normalized()
 	if mode != ModeAudio && mode != ModeVideoAudio {
 		mode = ModeVideo
 	}
@@ -242,25 +261,33 @@ func (m *Manager) Enqueue(ctx context.Context, item capture.Item, mode Mode) *Ta
 	m.mu.Lock()
 	active := 0
 	for _, existing := range m.tasks {
-		if existing.Status != "done" && existing.Status != "failed" {
+		if !isTerminal(existing.Status) && existing.Status != "paused" {
 			active++
 		}
 	}
 	m.seq++
-	t := &Task{ID: fmt.Sprintf("t%d", m.seq), Title: item.Title, Mode: mode, Status: "queued", CreatedAt: time.Now()}
+	t := &Task{ID: fmt.Sprintf("t%d", m.seq), Title: item.Title, Author: item.Author, CoverURL: item.CoverURL, Mode: mode, Status: "queued", CreatedAt: time.Now(), TotalBytes: expectedSize(item)}
 	if active >= maxQueued {
 		t.Status = "failed"
 		t.Error = fmt.Sprintf("下载队列已满（%d 个任务进行中），请等已有任务完成后再试", active)
 	}
 	m.tasks = append(m.tasks, t)
+	m.controls()[t.ID] = &taskControl{item: item, opts: opts}
 	if len(m.tasks) > 200 { // cap task history
+		dropped := m.tasks[:len(m.tasks)-200]
+		for _, d := range dropped {
+			if isTerminal(d.Status) || d.Status == "paused" {
+				delete(m.ctl, d.ID)
+			}
+		}
 		m.tasks = append([]*Task(nil), m.tasks[len(m.tasks)-200:]...)
 	}
+	m.saveHistoryLocked()
 	m.mu.Unlock()
 	if t.Status == "failed" {
 		return t
 	}
-	go m.run(ctx, t, item)
+	go m.run(ctx, t, item, opts)
 	return t
 }
 
@@ -276,6 +303,9 @@ func (m *Manager) set(t *Task, status string, progress float64, err error) {
 	}
 	if err != nil {
 		t.Error = err.Error()
+	}
+	if status != "downloading" {
+		m.saveHistoryLocked()
 	}
 }
 
@@ -337,10 +367,45 @@ func expectedSize(item capture.Item) int64 {
 	return item.FileSize
 }
 
-func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
+func (m *Manager) run(ctx context.Context, t *Task, item capture.Item, opts Options) {
+	ctx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	ctl := m.controls()[t.ID]
+	if ctl == nil {
+		ctl = &taskControl{item: item, opts: opts}
+		m.ctl[t.ID] = ctl
+	}
+	ctl.cancel = cancel
+	ctl.stopKind = ""
+	ctl.running = true
+	m.mu.Unlock()
+	defer func() {
+		cancel()
+		m.mu.Lock()
+		ctl.running = false
+		ctl.cancel = nil
+		m.saveHistoryLocked()
+		m.mu.Unlock()
+	}()
+	// failOrStop lands a ctx-cancelled task in paused/cancelled when
+	// the user asked for it, instead of reporting a failure.
+	failOrStop := func(err error) {
+		m.mu.Lock()
+		kind := ctl.stopKind
+		m.mu.Unlock()
+		if kind == "paused" || kind == "cancelled" {
+			m.mu.Lock()
+			t.Status = kind
+			t.Error = ""
+			m.saveHistoryLocked()
+			m.mu.Unlock()
+			return
+		}
+		m.set(t, "failed", -1, err)
+	}
 	release, err := m.acquireRun(ctx)
 	if err != nil {
-		m.set(t, "failed", -1, fmt.Errorf("任务在排队时被取消: %w", err))
+		failOrStop(fmt.Errorf("任务在排队时被取消: %w", err))
 		return
 	}
 	defer release()
@@ -355,11 +420,7 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 			return
 		}
 	}
-	base := SafeName(item.Title)
-	if item.Author != "" {
-		base += "-" + SafeName(item.Author)
-	}
-	base += "-" + time.Now().Format("20060102")
+	base := RenderName(opts.NameTemplate, item, opts.QualityLabel, time.Now())
 	// Serialize same base+URL: shared .part and output naming.
 	unlock := m.lockKey(base + "|" + item.MediaURL)
 	defer unlock()
@@ -371,12 +432,28 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 	partPath := filepath.Join(dirs.Video, truncateFilename(base+"-"+hex.EncodeToString(sum[:6])+".part"))
 
 	m.set(t, "downloading", 0, nil)
-	if err := m.fetch(ctx, item.MediaURL, partPath, expectedSize(item), func(done, total int64) {
+	progress := func(done, total int64) {
+		m.mu.Lock()
+		t.DownloadedBytes = done
 		if total > 0 {
-			m.set(t, "downloading", float64(done)/float64(total), nil)
+			t.TotalBytes = total
+			t.Progress = float64(done) / float64(total)
 		}
-	}); err != nil {
-		m.set(t, "failed", -1, err) // .part kept for resume
+		m.mu.Unlock()
+	}
+	var fetchErr error
+	// A leftover segment state means .part may be preallocated with
+	// holes; single-connection fetch would mistake its size for a
+	// continuous offset. Always finish segmented downloads segmented,
+	// even if the user lowered connections before resuming.
+	_, segErr := os.Stat(partPath + ".segments.json")
+	if opts.Connections > 1 || segErr == nil {
+		fetchErr = m.fetchSegmented(ctx, item.MediaURL, partPath, expectedSize(item), opts.Connections, progress)
+	} else {
+		fetchErr = m.fetch(ctx, item.MediaURL, partPath, expectedSize(item), progress)
+	}
+	if fetchErr != nil {
+		failOrStop(fetchErr) // .part kept for resume
 		return
 	}
 	m.set(t, "decrypting", 1, nil)
@@ -407,41 +484,23 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 	// Verified: the encrypted .part and its meta are no longer needed.
 	os.Remove(partPath)
 	os.Remove(partPath + ".meta.json")
+	os.Remove(partPath + ".segments.json")
 	m.mu.Lock()
 	t.OutFiles = append(t.OutFiles, videoPath)
 	m.mu.Unlock()
 
-	if t.Mode == ModeAudio || t.Mode == ModeVideoAudio {
-		m.set(t, "extracting", 1, nil)
-		if m.FFmpeg == nil || !m.FFmpeg.Available() {
-			m.set(t, "failed", -1, fmt.Errorf("FFmpeg 不可用，无法提取音频（视频已保存）"))
-			return
-		}
-		audioPath, releaseAudio := m.claimPath(filepath.Join(dirs.Audio, base+".m4a"))
-		err := m.FFmpeg.ExtractAudio(ctx, videoPath, audioPath)
-		releaseAudio()
-		if err != nil {
-			m.set(t, "failed", -1, err)
-			return
-		}
-		m.mu.Lock()
-		t.OutFiles = append(t.OutFiles, audioPath)
-		m.mu.Unlock()
-		if t.Mode == ModeAudio {
-			os.Remove(videoPath)
-			m.mu.Lock()
-			t.OutFiles = t.OutFiles[1:]
-			m.mu.Unlock()
-		}
-	}
+	// Cover first: metadata embedding needs the image file, and a
+	// cover failure must never fail the media task.
+	coverPath := ""
 	if item.CoverURL != "" && m.ValidateURL(item.CoverURL) == nil {
-		coverPath, releaseCover := m.claimPath(filepath.Join(dirs.Image, base+".jpg"))
-		coverPart := coverPath + ".part"
+		cp, releaseCover := m.claimPath(filepath.Join(dirs.Image, base+".jpg"))
+		coverPart := cp + ".part"
 		if err := m.fetch(ctx, item.CoverURL, coverPart, 0, nil); err == nil {
-			if err := linkOrRename(coverPart, coverPath); err == nil {
+			if err := linkOrRename(coverPart, cp); err == nil {
 				os.Remove(coverPart + ".meta.json")
+				coverPath = cp
 				m.mu.Lock()
-				t.OutFiles = append(t.OutFiles, coverPath)
+				t.OutFiles = append(t.OutFiles, cp)
 				m.mu.Unlock()
 			} else {
 				os.Remove(coverPart)
@@ -452,6 +511,62 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 			os.Remove(coverPart + ".meta.json")
 		}
 		releaseCover()
+	}
+	audioPath := ""
+	if t.Mode == ModeAudio || t.Mode == ModeVideoAudio {
+		m.set(t, "extracting", 1, nil)
+		if m.FFmpeg == nil || !m.FFmpeg.Available() {
+			m.set(t, "failed", -1, fmt.Errorf("FFmpeg 不可用，无法提取音频（视频已保存）"))
+			return
+		}
+		ap, releaseAudio := m.claimPath(filepath.Join(dirs.Audio, base+"."+opts.AudioFormat))
+		err := m.FFmpeg.ExtractAudioFormat(ctx, videoPath, ap, opts.AudioFormat)
+		releaseAudio()
+		if err != nil {
+			failOrStop(err)
+			return
+		}
+		audioPath = ap
+		m.mu.Lock()
+		t.OutFiles = append(t.OutFiles, ap)
+		m.mu.Unlock()
+	}
+	if opts.WriteMetadata && m.FFmpeg != nil && m.FFmpeg.Available() {
+		// Best-effort: metadata failure warns, never loses the media.
+		targets := []string{videoPath}
+		if audioPath != "" {
+			targets = append(targets, audioPath)
+		}
+		if t.Mode == ModeAudio {
+			targets = []string{audioPath}
+		}
+		for _, target := range targets {
+			if target == "" {
+				continue
+			}
+			outcome, err := m.FFmpeg.WriteMetadata(ctx, target, item.Title, item.Author, coverPath)
+			if err != nil || outcome == ffmpeg.MetadataCoverDegraded {
+				m.mu.Lock()
+				if err != nil {
+					t.Warning = "元数据写入未完全成功: " + err.Error()
+				} else {
+					t.Warning = "标题/作者已写入，封面未能嵌入"
+				}
+				m.mu.Unlock()
+			}
+		}
+	}
+	if t.Mode == ModeAudio {
+		os.Remove(videoPath)
+		m.mu.Lock()
+		kept := t.OutFiles[:0]
+		for _, f := range t.OutFiles {
+			if f != videoPath {
+				kept = append(kept, f)
+			}
+		}
+		t.OutFiles = kept
+		m.mu.Unlock()
 	}
 	m.set(t, "done", 1, nil)
 }

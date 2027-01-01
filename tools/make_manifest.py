@@ -106,27 +106,38 @@ def main():
         assets = []
         for a in comp["assets"]:
             if a.get("status") != "pinned":
-                continue  # pending-pin (incl. Mac FFmpeg): never advertised
-            if a.get("extra_assets"):
-                # The manifest asset model carries one archive; silently
-                # dropping extra archives would advertise an incomplete
-                # component. Fail loudly until the model supports them.
-                print(f"{comp['id']} {a['platform']}/{a['arch']}: pinned asset "
-                      "has extra_assets the manifest cannot represent yet",
-                      file=sys.stderr)
-                return 1
-            extract = {}
-            for member, dest in a["extract"].items():
+                continue  # pending-pin (Mac aria2c): never advertised
+            def strip_extract(mapping):
                 # staging dest is <component-dir>/<file>; component install
                 # dir already is that directory, so strip the first segment.
-                extract[member] = dest.split("/", 1)[1] if "/" in dest else dest
+                return {member: dest.split("/", 1)[1] if "/" in dest else dest
+                        for member, dest in mapping.items()}
             smoke = ["-version"] if comp["id"] in ("ffmpeg", "aria2c") else None
             if comp["id"] == "aria2c":
                 smoke = ["--version"]
-            assets.append(asset_entry(
+            entry = asset_entry(
                 a["platform"], a["arch"], [a["url"]], a["sha256"].lower(),
                 a.get("size_bytes_approx", 0), a.get("archive", "zip"),
-                extract, smoke, a.get("max_download_bytes", 0)))
+                strip_extract(a["extract"]), smoke,
+                a.get("max_download_bytes", 0))
+            # Extra archives (Mac FFmpeg ships ffmpeg/ffprobe as two
+            # zips): every archive keeps its own pinned hash; the core
+            # installer downloads+verifies+extracts each into the same
+            # component dir. Dropping one would advertise an incomplete
+            # component, so they are carried, never silently omitted.
+            extras = []
+            for extra in a.get("extra_assets", []):
+                extras.append({
+                    "urls": [extra["url"]],
+                    "sha256": extra["sha256"].lower(),
+                    "size_bytes": extra.get("size_bytes_approx", 0),
+                    "archive": extra.get("archive", a.get("archive", "zip")),
+                    "extract": strip_extract(extra["extract"]),
+                    "max_bytes": a.get("max_download_bytes", 0),
+                })
+            if extras:
+                entry["extra_assets"] = extras
+            assets.append(entry)
         components.append({
             "id": comp["id"], "name": comp["name"], "version": comp["version"],
             "license": comp.get("license"), "homepage": comp.get("homepage"),

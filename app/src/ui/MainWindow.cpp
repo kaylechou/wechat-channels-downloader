@@ -63,7 +63,17 @@ MainWindow::MainWindow(QWidget *parent)
     const int qualityIndex = m_qualityCombo->findData(settings.quality);
     if (qualityIndex >= 0)
         m_qualityCombo->setCurrentIndex(qualityIndex);
-    syncMenuState(); // 菜单勾选（清晰度/仅音频）与恢复的设置对齐
+    m_nameTemplateEdit->setText(settings.nameTemplate);
+    const int audioFormatIndex = m_audioFormatCombo->findData(settings.audioFormat);
+    if (audioFormatIndex >= 0)
+        m_audioFormatCombo->setCurrentIndex(audioFormatIndex);
+    m_writeMetadataCheck->setChecked(settings.writeMetadata);
+    const int connectionsIndex = m_connectionsCombo->findData(settings.connections);
+    if (connectionsIndex >= 0)
+        m_connectionsCombo->setCurrentIndex(connectionsIndex);
+    m_notifyCheck->setChecked(settings.notifyOnComplete);
+    setupTrayIcon(); // 完成通知托盘（不可用时日志+状态栏兜底）
+    syncMenuState(); // 菜单勾选（清晰度/仅音频等）与恢复的设置对齐
 
     // 首次启动合规提示（只弹一次，确认后落盘；拒绝则不启动核心直接退出）。
     if (!showComplianceNoticeIfNeeded()) {
@@ -79,6 +89,25 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_qualityCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         saveSettings();
+        syncMenuState();
+    });
+    connect(m_nameTemplateEdit, &QLineEdit::editingFinished, this,
+            [this] { saveSettings(); });
+    connect(m_audioFormatCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        saveSettings();
+        syncMenuState();
+    });
+    connect(m_connectionsCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        saveSettings();
+        syncMenuState();
+    });
+    connect(m_writeMetadataCheck, &QCheckBox::toggled, this, [this](bool) {
+        saveSettings();
+        syncMenuState();
+    });
+    connect(m_notifyCheck, &QCheckBox::toggled, this, [this](bool) {
+        saveSettings();
+        updateTrayVisibility();
         syncMenuState();
     });
 
@@ -279,10 +308,10 @@ void MainWindow::buildUi()
         QStringLiteral("❓ 开始捕获会安装证书信任并把系统代理指向本地代理（地址见日志/状态灯），然后在微信里播放视频号；停止会还原系统代理。"));
     m_downloadButton = makeButton(
         QStringLiteral("下载选中"),
-        QStringLiteral("❓ 下载左侧列表中选中的视频（按下方设置：保存目录、清晰度，以及是否仅音频）。也可双击某一行直接下载。"));
+        QStringLiteral("❓ 下载左侧列表中选中的视频（可多选，Ctrl/Shift 点选后批量下载；按下方设置：保存目录、清晰度、文件名模板等，以及是否仅音频）。也可双击直接下载选中项。"));
     m_audioButton = makeButton(
         QStringLiteral("仅音频"),
-        QStringLiteral("❓ 只下载选中视频的音频（提取为音频文件），不保存画面。"));
+        QStringLiteral("❓ 只下载选中视频的音频（可多选；按下方音频格式提取为音频文件），不保存画面。"));
     m_uninstallButton = makeButton(
         QStringLiteral("卸载证书并还原网络"),
         QStringLiteral("❓ 停止代理、还原系统网络设置并卸载捕获证书；不用本工具时建议执行，避免影响正常上网。"),
@@ -319,23 +348,135 @@ void MainWindow::buildUi()
 
     auto *capturesBox = new QGroupBox(QStringLiteral("捕获到的视频"), splitter);
     auto *capturesLayout = new QVBoxLayout(capturesBox);
+    // 搜索（标题/作者过滤）+ 条数 + 删除选中捕获
+    auto *captureToolsRow = new QHBoxLayout();
+    m_captureSearchEdit = new QLineEdit(capturesBox);
+    m_captureSearchEdit->setPlaceholderText(QStringLiteral("搜索标题或作者…"));
+    m_captureSearchEdit->setClearButtonEnabled(true);
+    m_captureSearchEdit->setToolTip(
+        QStringLiteral("❓ 输入关键词按标题或作者过滤捕获列表（不区分大小写）；清空恢复全部。过滤只影响显示，不影响已捕获的数据。"));
+    m_captureCountLabel = new QLabel(QStringLiteral("共 0 条"), capturesBox);
+    m_captureCountLabel->setObjectName(QStringLiteral("captureCount"));
+    m_captureCountLabel->setToolTip(
+        QStringLiteral("❓ 捕获总数；搜索过滤时同时显示筛选后的条数。"));
+    m_deleteCaptureButton = makeButton(
+        QStringLiteral("删除选中"),
+        QStringLiteral("❓ 删除选中的捕获记录（可多选，Ctrl/Shift 点选）；只删列表记录，不删除已下载的文件。"));
+    captureToolsRow->addWidget(m_captureSearchEdit, 1);
+    captureToolsRow->addWidget(m_captureCountLabel);
+    captureToolsRow->addWidget(m_deleteCaptureButton);
+    capturesLayout->addLayout(captureToolsRow);
+    connect(m_captureSearchEdit, &QLineEdit::textChanged, this,
+            [this](const QString &) { renderCapturesTable(); });
+    connect(m_deleteCaptureButton, &QPushButton::clicked, this,
+            [this] { deleteSelectedCaptures(); });
+
     m_capturesTable = makeTable(
-        {QStringLiteral("ID"), QStringLiteral("标题"), QStringLiteral("作者"),
-         QStringLiteral("时长"), QStringLiteral("清晰度"), QStringLiteral("大小"),
-         QStringLiteral("捕获时间")},
-        QStringLiteral("❓ 开始捕获后在微信里播放的视频号视频会出现在这里；选中一行后点「下载选中」或「仅音频」，双击直接下载。"));
-    capturesLayout->addWidget(m_capturesTable);
+        {QStringLiteral("封面"), QStringLiteral("ID"), QStringLiteral("标题"),
+         QStringLiteral("作者"), QStringLiteral("时长"), QStringLiteral("清晰度"),
+         QStringLiteral("大小"), QStringLiteral("捕获时间")},
+        QStringLiteral("❓ 开始捕获后在微信里播放的视频号视频会出现在这里（封面异步加载，加载不到显示占位）；可多选（Ctrl/Shift 点选）后点「下载选中」批量下载，双击直接下载选中项，右键有更多操作。"));
+    m_capturesTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_capturesTable->setIconSize(QSize(64, 36));
+    m_capturesTable->verticalHeader()->setDefaultSectionSize(44);
+    m_capturesTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+    m_capturesTable->setColumnWidth(0, 76);
+    m_capturesTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_capturesTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    capturesLayout->addWidget(m_capturesTable, 1);
     connect(m_capturesTable, &QTableWidget::cellDoubleClicked, this,
             [this](int, int) { downloadSelected(m_audioOnlyCheck->isChecked()); });
+    connect(m_capturesTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        if (m_renderingCaptures)
+            return;
+        updateCaptureDetail();
+        syncCaptureActionState();
+    });
+    connect(m_capturesTable, &QTableWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) { showCapturesContextMenu(pos); });
+
+    // 选中详情面板：封面大图 + 标题/作者/时长大小/清晰度档/捕获时间
+    auto *detailRow = new QHBoxLayout();
+    m_detailCoverLabel = new QLabel(capturesBox);
+    m_detailCoverLabel->setObjectName(QStringLiteral("detailCover"));
+    m_detailCoverLabel->setFixedSize(168, 95);
+    m_detailCoverLabel->setAlignment(Qt::AlignCenter);
+    m_detailCoverLabel->setToolTip(
+        QStringLiteral("❓ 选中捕获的封面大图；封面异步加载，加载不到时显示占位，不影响下载。"));
+    auto *detailTextLayout = new QVBoxLayout();
+    m_detailTitleLabel = new QLabel(QStringLiteral("选中一条捕获查看详情"), capturesBox);
+    m_detailTitleLabel->setObjectName(QStringLiteral("detailTitle"));
+    m_detailTitleLabel->setWordWrap(true);
+    m_detailTitleLabel->setToolTip(QStringLiteral("❓ 选中捕获的标题。"));
+    m_detailMetaLabel = new QLabel(capturesBox);
+    m_detailMetaLabel->setObjectName(QStringLiteral("detailMeta"));
+    m_detailMetaLabel->setWordWrap(true);
+    m_detailMetaLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_detailMetaLabel->setToolTip(
+        QStringLiteral("❓ 选中捕获的作者、时长、大小、清晰度档与捕获时间；时长为按大小/码率估算时标注（估）。"));
+    detailTextLayout->addWidget(m_detailTitleLabel);
+    detailTextLayout->addWidget(m_detailMetaLabel, 1);
+    detailRow->addWidget(m_detailCoverLabel);
+    detailRow->addLayout(detailTextLayout, 1);
+    capturesLayout->addLayout(detailRow);
 
     auto *tasksBox = new QGroupBox(QStringLiteral("下载任务"), splitter);
     auto *tasksLayout = new QVBoxLayout(tasksBox);
     m_tasksTable = makeTable(
-        {QStringLiteral("ID"), QStringLiteral("标题"), QStringLiteral("模式"),
-         QStringLiteral("进度"), QStringLiteral("状态"), QStringLiteral("速度"),
-         QStringLiteral("产物 / 失败原因")},
-        QStringLiteral("❓ 每个下载任务的进度、速度与状态；完成后显示产物路径，失败显示原因（悬停看全文）。"));
-    tasksLayout->addWidget(m_tasksTable);
+        {QStringLiteral("ID"), QStringLiteral("标题"), QStringLiteral("作者"),
+         QStringLiteral("模式"), QStringLiteral("进度"), QStringLiteral("状态"),
+         QStringLiteral("速度"), QStringLiteral("产物 / 失败原因")},
+        QStringLiteral("❓ 每个下载任务的进度（已下载/总大小）、速度与状态；完成后显示产物路径，失败显示原因（悬停看全文）。选中一行后可用下方按钮或右键暂停/继续/取消/重试/删除记录/打开所在文件夹。"));
+    m_tasksTable->setIconSize(QSize(48, 27));
+    m_tasksTable->verticalHeader()->setDefaultSectionSize(36);
+    m_tasksTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_tasksTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    tasksLayout->addWidget(m_tasksTable, 1);
+    connect(m_tasksTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        if (!m_renderingTasks)
+            syncTaskActionState();
+    });
+    connect(m_tasksTable, &QTableWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) { showTasksContextMenu(pos); });
+    // 任务行操作按钮行（与右键菜单/下载菜单同一槽函数、按状态启停）
+    auto *taskToolsRow = new QHBoxLayout();
+    taskToolsRow->setSpacing(6);
+    m_taskPauseButton = makeButton(
+        QStringLiteral("暂停"),
+        QStringLiteral("❓ 暂停选中的下载任务（排队中/下载中可用）；已下载部分保留，点「继续」接着下。"));
+    m_taskResumeButton = makeButton(
+        QStringLiteral("继续"),
+        QStringLiteral("❓ 继续选中的已暂停任务，从已下载处接着下载。"));
+    m_taskCancelButton = makeButton(
+        QStringLiteral("取消"),
+        QStringLiteral("❓ 取消选中的任务（排队/下载/暂停中可用）；取消后可用「重试」重新下载。"));
+    m_taskRetryButton = makeButton(
+        QStringLiteral("重试"),
+        QStringLiteral("❓ 重新下载选中的失败/已取消任务（沿用原保存路径与设置）。"));
+    m_taskDeleteButton = makeButton(
+        QStringLiteral("删除记录"),
+        QStringLiteral("❓ 删除选中的任务记录（已完成/失败/已取消/已暂停可用）；只删记录，不删除已下载的文件。"));
+    m_taskOpenFolderButton = makeButton(
+        QStringLiteral("打开所在文件夹"),
+        QStringLiteral("❓ 在文件管理器里打开选中任务产物所在的文件夹。"));
+    for (QPushButton *button :
+         {m_taskPauseButton, m_taskResumeButton, m_taskCancelButton, m_taskRetryButton,
+          m_taskDeleteButton, m_taskOpenFolderButton})
+        taskToolsRow->addWidget(button);
+    taskToolsRow->addStretch(1);
+    tasksLayout->addLayout(taskToolsRow);
+    connect(m_taskPauseButton, &QPushButton::clicked, this,
+            [this] { runTaskAction(QStringLiteral("pause")); });
+    connect(m_taskResumeButton, &QPushButton::clicked, this,
+            [this] { runTaskAction(QStringLiteral("resume")); });
+    connect(m_taskCancelButton, &QPushButton::clicked, this,
+            [this] { runTaskAction(QStringLiteral("cancel")); });
+    connect(m_taskRetryButton, &QPushButton::clicked, this,
+            [this] { runTaskAction(QStringLiteral("retry")); });
+    connect(m_taskDeleteButton, &QPushButton::clicked, this,
+            [this] { runTaskAction(QStringLiteral("delete")); });
+    connect(m_taskOpenFolderButton, &QPushButton::clicked, this,
+            [this] { openTaskFolder(); });
 
     splitter->addWidget(capturesBox);
     splitter->addWidget(tasksBox);
@@ -343,9 +484,10 @@ void MainWindow::buildUi()
     splitter->setStretchFactor(1, 2);
     root->addWidget(splitter, 1);
 
-    // ---- 设置：视频/音频/图片下载路径（各自独立）/ 仅音频 / 清晰度 ----
-    auto *settingsBox = new QGroupBox(QStringLiteral("下载路径设置"), central);
-    settingsBox->setToolTip(QStringLiteral("❓ 视频、音频、图片（封面）分别保存到哪个文件夹，可各自设置；改动自动保存，下次打开仍生效。"));
+    // ---- 设置：三类路径 / 仅音频 / 清晰度 / 文件名模板 / 音频格式 /
+    // 写入元数据 / 下载连接数 / 完成通知（改动自动保存、随下载请求发送）----
+    auto *settingsBox = new QGroupBox(QStringLiteral("下载设置"), central);
+    settingsBox->setToolTip(QStringLiteral("❓ 视频、音频、图片（封面）分别保存到哪个文件夹，以及文件名模板、音频格式、元数据、连接数与完成通知；改动自动保存，下次打开仍生效。"));
     auto *settingsGrid = new QGridLayout(settingsBox);
     settingsGrid->setSpacing(8);
     auto addDirRow = [this, settingsBox, settingsGrid](int row, const QString &label,
@@ -395,6 +537,61 @@ void MainWindow::buildUi()
     optionsRow->addWidget(m_qualityCombo);
     optionsRow->addStretch(1);
     settingsGrid->addLayout(optionsRow, 3, 0, 1, 3);
+
+    // 文件名模板：占位符 {title}{author}{date}{quality} 由核心展开，
+    // 扩展名由核心按下载类型添加；留空按 {title}。
+    const QString nameTemplateTip = QStringLiteral(
+        "❓ 下载文件名的模板，可用占位符：{title} 标题、{author} 作者、{date} 日期、"
+        "{quality} 清晰度，例如 {author}-{title}-{quality}。扩展名由核心按类型自动添加；"
+        "留空按 {title}。改动自动保存，随每次下载发送。");
+    auto *nameTemplateLabel = new QLabel(QStringLiteral("文件名模板"), settingsBox);
+    nameTemplateLabel->setToolTip(nameTemplateTip);
+    m_nameTemplateEdit = new QLineEdit(settingsBox);
+    m_nameTemplateEdit->setToolTip(nameTemplateTip);
+    m_nameTemplateEdit->setPlaceholderText(
+        QStringLiteral("{title}（可用 {title} {author} {date} {quality}）"));
+    settingsGrid->addWidget(nameTemplateLabel, 4, 0);
+    settingsGrid->addWidget(m_nameTemplateEdit, 4, 1, 1, 2);
+
+    const QString audioFormatTip = QStringLiteral(
+        "❓ 仅音频下载时提取的音频格式：M4A 体积小兼容好（默认），MP3 通用，"
+        "WAV/FLAC 无损但体积大。改动自动保存，随每次下载发送。");
+    auto *audioFormatLabel = new QLabel(QStringLiteral("音频格式"), settingsBox);
+    audioFormatLabel->setToolTip(audioFormatTip);
+    m_audioFormatCombo = new QComboBox(settingsBox);
+    m_audioFormatCombo->setToolTip(audioFormatTip);
+    m_audioFormatCombo->addItem(QStringLiteral("M4A"), QStringLiteral("m4a"));
+    m_audioFormatCombo->addItem(QStringLiteral("MP3"), QStringLiteral("mp3"));
+    m_audioFormatCombo->addItem(QStringLiteral("WAV"), QStringLiteral("wav"));
+    m_audioFormatCombo->addItem(QStringLiteral("FLAC"), QStringLiteral("flac"));
+    const QString connectionsTip = QStringLiteral(
+        "❓ 单个任务的下载连接数：连接越多通常越快，网络不稳时选 1 最稳，"
+        "一般选 4，带宽充足可选 8。改动自动保存，随每次下载发送。");
+    auto *connectionsLabel = new QLabel(QStringLiteral("下载连接数"), settingsBox);
+    connectionsLabel->setToolTip(connectionsTip);
+    m_connectionsCombo = new QComboBox(settingsBox);
+    m_connectionsCombo->setToolTip(connectionsTip);
+    m_connectionsCombo->addItem(QStringLiteral("1（最稳）"), 1);
+    m_connectionsCombo->addItem(QStringLiteral("4"), 4);
+    m_connectionsCombo->addItem(QStringLiteral("8（最快）"), 8);
+    m_writeMetadataCheck = new QCheckBox(QStringLiteral("写入元数据"), settingsBox);
+    m_writeMetadataCheck->setToolTip(
+        QStringLiteral("❓ 勾选后把标题、作者等信息写入下载文件的元数据（播放器里能看到标题/作者）；不勾选则不写入。改动自动保存，随每次下载发送。"));
+    m_notifyCheck = new QCheckBox(QStringLiteral("下载完成通知"), settingsBox);
+    m_notifyCheck->setToolTip(
+        QStringLiteral("❓ 勾选后下载完成时弹系统通知（托盘图标同时显示，点通知打开产物所在文件夹）；系统托盘不可用时改为日志+状态栏提示。改动自动保存。"));
+    auto *optionsRow2 = new QHBoxLayout();
+    optionsRow2->addWidget(audioFormatLabel);
+    optionsRow2->addWidget(m_audioFormatCombo);
+    optionsRow2->addSpacing(16);
+    optionsRow2->addWidget(connectionsLabel);
+    optionsRow2->addWidget(m_connectionsCombo);
+    optionsRow2->addSpacing(16);
+    optionsRow2->addWidget(m_writeMetadataCheck);
+    optionsRow2->addSpacing(16);
+    optionsRow2->addWidget(m_notifyCheck);
+    optionsRow2->addStretch(1);
+    settingsGrid->addLayout(optionsRow2, 5, 0, 1, 3);
     root->addWidget(settingsBox);
 
     // ---- 日志区 ----
@@ -474,6 +671,25 @@ void MainWindow::buildMenus()
         QStringLiteral("❓ 检测核心、微信版本、渲染路径、代理与证书状态，并刷新上方四盏状态灯；核心已退出时先重新拉起。"),
         QKeySequence(Qt::Key_F5));
     connect(m_detectAction, &QAction::triggered, this, [this] { runOneClickDetect(); });
+    m_refreshCapturesAction = makeAction(
+        captureMenu, QStringLiteral("刷新捕获列表"),
+        QStringLiteral("❓ 立即向核心刷新捕获列表（平时每 2 秒自动刷新）。"));
+    connect(m_refreshCapturesAction, &QAction::triggered, this,
+            [this] { refreshCaptures(false); });
+    QAction *searchCaptureAction = makeAction(
+        captureMenu, QStringLiteral("搜索捕获…"),
+        QStringLiteral("❓ 跳到捕获列表上方的搜索框，按标题或作者过滤。"),
+        QKeySequence(QStringLiteral("Ctrl+F")));
+    connect(searchCaptureAction, &QAction::triggered, this, [this] {
+        m_captureSearchEdit->setFocus();
+        m_captureSearchEdit->selectAll();
+    });
+    // 不绑 Delete 快捷键：窗口级快捷键会抢搜索框/模板框里的删字按键。
+    m_deleteCaptureAction = makeAction(
+        captureMenu, QStringLiteral("删除选中捕获"),
+        QStringLiteral("❓ 删除选中的捕获记录（可多选）；只删列表记录，不删除已下载的文件。"));
+    connect(m_deleteCaptureAction, &QAction::triggered, this,
+            [this] { deleteSelectedCaptures(); });
     captureMenu->addSeparator();
     m_uninstallAction = makeAction(
         captureMenu, QStringLiteral("卸载证书并还原网络…"),
@@ -486,15 +702,52 @@ void MainWindow::buildMenus()
     downloadMenu->setToolTipsVisible(true);
     m_downloadAction = makeAction(
         downloadMenu, QStringLiteral("下载选中"),
-        QStringLiteral("❓ 下载左侧列表中选中的视频（按下方设置：保存目录、清晰度，以及是否仅音频）。也可双击某一行直接下载。"),
+        QStringLiteral("❓ 下载左侧列表中选中的视频（可多选批量下载；按下方设置：保存目录、清晰度、文件名模板等，以及是否仅音频）。也可双击直接下载选中项。"),
         QKeySequence(QStringLiteral("Ctrl+D")));
     connect(m_downloadAction, &QAction::triggered, this,
             [this] { downloadSelected(m_audioOnlyCheck->isChecked()); });
     m_audioAction = makeAction(
         downloadMenu, QStringLiteral("仅音频"),
-        QStringLiteral("❓ 只下载选中视频的音频（提取为音频文件），不保存画面。"),
+        QStringLiteral("❓ 只下载选中视频的音频（可多选；按下方音频格式提取），不保存画面。"),
         QKeySequence(QStringLiteral("Ctrl+Shift+A")));
     connect(m_audioAction, &QAction::triggered, this, [this] { downloadSelected(true); });
+    downloadMenu->addSeparator();
+    // 任务行操作：与任务表下方按钮/右键菜单同一槽函数，按选中任务状态启停
+    m_taskPauseAction = makeAction(
+        downloadMenu, QStringLiteral("暂停选中任务"),
+        QStringLiteral("❓ 暂停右侧任务列表中选中的任务（排队中/下载中可用）；已下载部分保留，可继续。"));
+    connect(m_taskPauseAction, &QAction::triggered, this,
+            [this] { runTaskAction(QStringLiteral("pause")); });
+    m_taskResumeAction = makeAction(
+        downloadMenu, QStringLiteral("继续选中任务"),
+        QStringLiteral("❓ 继续选中的已暂停任务，从已下载处接着下载。"));
+    connect(m_taskResumeAction, &QAction::triggered, this,
+            [this] { runTaskAction(QStringLiteral("resume")); });
+    m_taskCancelAction = makeAction(
+        downloadMenu, QStringLiteral("取消选中任务"),
+        QStringLiteral("❓ 取消选中的任务（排队/下载/暂停中可用）；取消后可用「重试」重新下载。"));
+    connect(m_taskCancelAction, &QAction::triggered, this,
+            [this] { runTaskAction(QStringLiteral("cancel")); });
+    m_taskRetryAction = makeAction(
+        downloadMenu, QStringLiteral("重试选中任务"),
+        QStringLiteral("❓ 重新下载选中的失败/已取消任务（沿用原保存路径与设置）。"));
+    connect(m_taskRetryAction, &QAction::triggered, this,
+            [this] { runTaskAction(QStringLiteral("retry")); });
+    m_taskDeleteAction = makeAction(
+        downloadMenu, QStringLiteral("删除选中任务记录"),
+        QStringLiteral("❓ 删除选中的任务记录（已完成/失败/已取消/已暂停可用）；只删记录，不删除已下载的文件。"));
+    connect(m_taskDeleteAction, &QAction::triggered, this,
+            [this] { runTaskAction(QStringLiteral("delete")); });
+    m_taskOpenFolderAction = makeAction(
+        downloadMenu, QStringLiteral("打开选中任务所在文件夹"),
+        QStringLiteral("❓ 在文件管理器里打开选中任务产物所在的文件夹。"));
+    connect(m_taskOpenFolderAction, &QAction::triggered, this,
+            [this] { openTaskFolder(); });
+    m_refreshTasksAction = makeAction(
+        downloadMenu, QStringLiteral("刷新任务列表"),
+        QStringLiteral("❓ 立即向核心刷新下载任务列表（平时每 2 秒自动刷新）。"));
+    connect(m_refreshTasksAction, &QAction::triggered, this,
+            [this] { refreshTasks(false); });
     downloadMenu->addSeparator();
     QAction *openDownloadDir = makeAction(
         downloadMenu, QStringLiteral("打开下载文件夹"),
@@ -557,6 +810,72 @@ void MainWindow::buildMenus()
     m_audioOnlyAction->setCheckable(true);
     connect(m_audioOnlyAction, &QAction::toggled, this,
             [this](bool checked) { m_audioOnlyCheck->setChecked(checked); });
+    QAction *nameTemplateAction = makeAction(
+        settingsMenu, QStringLiteral("文件名模板…"),
+        QStringLiteral("❓ 跳到下方文件名模板输入框；可用占位符 {title} {author} {date} {quality}，例如 {author}-{title}。"));
+    connect(nameTemplateAction, &QAction::triggered, this, [this] {
+        m_nameTemplateEdit->setFocus();
+        m_nameTemplateEdit->selectAll();
+    });
+    // 音频格式/连接数子菜单：与设置区下拉同一组值，选中即写回下拉框，
+    // 保存与下载只认下拉框这一份状态（同清晰度子菜单口径）。
+    QMenu *audioFormatMenu = settingsMenu->addMenu(QStringLiteral("音频格式"));
+    audioFormatMenu->setToolTipsVisible(true);
+    m_audioFormatGroup = new QActionGroup(this);
+    m_audioFormatGroup->setExclusive(true);
+    const QList<QPair<QString, QString>> audioFormats = {
+        {QStringLiteral("M4A"), QStringLiteral("m4a")},
+        {QStringLiteral("MP3"), QStringLiteral("mp3")},
+        {QStringLiteral("WAV"), QStringLiteral("wav")},
+        {QStringLiteral("FLAC"), QStringLiteral("flac")},
+    };
+    for (const auto &format : audioFormats) {
+        QAction *action = makeAction(
+            audioFormatMenu, format.first,
+            QStringLiteral("❓ 仅音频下载时提取的音频格式：M4A 体积小兼容好，MP3 通用，WAV/FLAC 无损但体积大。"));
+        action->setCheckable(true);
+        action->setData(format.second);
+        m_audioFormatGroup->addAction(action);
+    }
+    connect(m_audioFormatGroup, &QActionGroup::triggered, this, [this](QAction *action) {
+        const int index = m_audioFormatCombo->findData(action->data());
+        if (index >= 0)
+            m_audioFormatCombo->setCurrentIndex(index); // 触发保存+菜单同步
+    });
+    QMenu *connectionsMenu = settingsMenu->addMenu(QStringLiteral("下载连接数"));
+    connectionsMenu->setToolTipsVisible(true);
+    m_connectionsGroup = new QActionGroup(this);
+    m_connectionsGroup->setExclusive(true);
+    const QList<QPair<QString, int>> connectionOptions = {
+        {QStringLiteral("1（最稳）"), 1},
+        {QStringLiteral("4"), 4},
+        {QStringLiteral("8（最快）"), 8},
+    };
+    for (const auto &option : connectionOptions) {
+        QAction *action = makeAction(
+            connectionsMenu, option.first,
+            QStringLiteral("❓ 单个任务的下载连接数：越多通常越快，网络不稳时选 1 最稳，一般选 4。"));
+        action->setCheckable(true);
+        action->setData(option.second);
+        m_connectionsGroup->addAction(action);
+    }
+    connect(m_connectionsGroup, &QActionGroup::triggered, this, [this](QAction *action) {
+        const int index = m_connectionsCombo->findData(action->data());
+        if (index >= 0)
+            m_connectionsCombo->setCurrentIndex(index); // 触发保存+菜单同步
+    });
+    m_writeMetadataAction = makeAction(
+        settingsMenu, QStringLiteral("写入元数据"),
+        QStringLiteral("❓ 勾选后把标题、作者等信息写入下载文件的元数据；不勾选则不写入。"));
+    m_writeMetadataAction->setCheckable(true);
+    connect(m_writeMetadataAction, &QAction::toggled, this,
+            [this](bool checked) { m_writeMetadataCheck->setChecked(checked); });
+    m_notifyAction = makeAction(
+        settingsMenu, QStringLiteral("下载完成通知"),
+        QStringLiteral("❓ 勾选后下载完成时弹系统通知（托盘图标同时显示）；托盘不可用时改为日志+状态栏提示。"));
+    m_notifyAction->setCheckable(true);
+    connect(m_notifyAction, &QAction::toggled, this,
+            [this](bool checked) { m_notifyCheck->setChecked(checked); });
     settingsMenu->addSeparator();
     m_compatAction = makeAction(
         settingsMenu, QStringLiteral("切换兼容模式（网页路径）…"),
@@ -642,6 +961,32 @@ void MainWindow::syncMenuState()
                 action->setChecked(true);
         }
     }
+    if (m_audioFormatGroup && m_audioFormatCombo) {
+        const QString format = m_audioFormatCombo->currentData().toString();
+        for (QAction *action : m_audioFormatGroup->actions()) {
+            if (action->data().toString() == format && !action->isChecked())
+                action->setChecked(true);
+        }
+    }
+    if (m_connectionsGroup && m_connectionsCombo) {
+        const int connections = m_connectionsCombo->currentData().toInt();
+        for (QAction *action : m_connectionsGroup->actions()) {
+            if (action->data().toInt() == connections && !action->isChecked())
+                action->setChecked(true);
+        }
+    }
+    if (m_writeMetadataAction && m_writeMetadataCheck &&
+        m_writeMetadataAction->isChecked() != m_writeMetadataCheck->isChecked())
+        m_writeMetadataAction->setChecked(m_writeMetadataCheck->isChecked());
+    if (m_notifyAction && m_notifyCheck &&
+        m_notifyAction->isChecked() != m_notifyCheck->isChecked())
+        m_notifyAction->setChecked(m_notifyCheck->isChecked());
+    if (m_refreshCapturesAction)
+        m_refreshCapturesAction->setEnabled(ready);
+    if (m_refreshTasksAction)
+        m_refreshTasksAction->setEnabled(ready);
+    syncCaptureActionState(); // 删除捕获启停 + 下载按钮计数文案
+    syncTaskActionState();    // 任务按钮/菜单按选中任务状态启停
 }
 
 void MainWindow::runOneClickDetect()
@@ -674,7 +1019,7 @@ void MainWindow::openDownloadFolder(QLineEdit *edit, const QString &label)
     if (path.isEmpty()) {
         QMessageBox::information(
             this, QStringLiteral("打开文件夹"),
-            QStringLiteral("%1尚未设置，请先在下方「下载路径设置」里填写或浏览选择。")
+            QStringLiteral("%1尚未设置，请先在下方「下载设置」里填写或浏览选择。")
                 .arg(label));
         return;
     }
@@ -712,10 +1057,12 @@ void MainWindow::showUsage()
         this, QStringLiteral("使用说明"),
         QStringLiteral(
             "1. 点「开始捕获」（或菜单 捕获 → 开始捕获），按系统提示允许安装证书/设置代理；\n"
-            "2. 在微信里打开视频号，播放要下载的视频，捕获到的视频会出现在左侧列表；\n"
-            "3. 选中一行，点「下载选中」或「仅音频」（也可双击该行），进度看右侧任务列表；\n"
-            "4. 视频/音频/图片分别保存到下方设置的三类路径，可在 文件 菜单里打开对应文件夹；\n"
-            "5. 不用时点「停止捕获」还原网络；长期不用可用「卸载证书并还原网络」清掉证书。\n\n"
+            "2. 在微信里打开视频号，播放要下载的视频，捕获到的视频会出现在左侧列表（带封面，可按标题/作者搜索，选中看下方详情）；\n"
+            "3. 选中一条或多条（Ctrl/Shift 多选），点「下载选中」或「仅音频」（也可双击），进度看右侧任务列表；\n"
+            "4. 任务可暂停/继续/取消/重试/删除记录/打开所在文件夹（任务表下方按钮、右键或 下载 菜单）；\n"
+            "5. 视频/音频/图片分别保存到下方设置的三类路径，可在 文件 菜单里打开对应文件夹；"
+            "文件名模板（{title} {author} {date} {quality}）、音频格式、写入元数据、下载连接数与完成通知都在下方「下载设置」；\n"
+            "6. 不用时点「停止捕获」还原网络；长期不用可用「卸载证书并还原网络」清掉证书。\n\n"
             "状态灯：微信版本 / 渲染路径 / 代理 / 证书，点「一键检测」（F5）刷新。\n"
             "渲染路径显示 LiteApp 且捕获不到时，用 设置 → 切换兼容模式（网页路径），"
             "然后完全退出并重新打开微信再检测；想恢复用 设置 → 还原 engineConfig。\n"
@@ -778,6 +1125,11 @@ void MainWindow::saveSettings()
     settings.saveDir = settings.videoDir;
     settings.audioOnly = m_audioOnlyCheck->isChecked();
     settings.quality = m_qualityCombo->currentData().toString();
+    settings.nameTemplate = m_nameTemplateEdit->text().trimmed();
+    settings.audioFormat = m_audioFormatCombo->currentData().toString();
+    settings.writeMetadata = m_writeMetadataCheck->isChecked();
+    settings.connections = m_connectionsCombo->currentData().toInt();
+    settings.notifyOnComplete = m_notifyCheck->isChecked();
     SettingsStore::save(settings);
 }
 

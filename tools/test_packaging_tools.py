@@ -146,8 +146,23 @@ def main():
             for asset in comp["assets"]:
                 assert fc.is_sha256(asset["sha256"]), comp["id"]
                 assert all(u.startswith("https://") for u in asset["urls"])
-        # Mac ffmpeg is pending-pin: must NOT be advertised.
-        assert all(a["platform"] == "windows" for a in by_id["ffmpeg"]["assets"])
+        # FFmpeg is pinned for windows + darwin (both arches) and must
+        # be advertised with complete hashes; Mac ffmpeg/ffprobe are
+        # separate zips, so darwin assets carry extra_assets whose
+        # hashes must be present too (never silently dropped).
+        ff_assets = {(a["platform"], a["arch"]): a
+                     for a in by_id["ffmpeg"]["assets"]}
+        assert set(ff_assets) == {("windows", "amd64"),
+                                  ("darwin", "amd64"),
+                                  ("darwin", "arm64")}, ff_assets.keys()
+        for arch in ("amd64", "arm64"):
+            extras = ff_assets[("darwin", arch)].get("extra_assets", [])
+            assert len(extras) == 1, (arch, extras)
+            assert fc.is_sha256(extras[0]["sha256"])
+            assert extras[0]["extract"] == {"ffprobe": "ffprobe"}
+        # Mac aria2c stays pending-pin: must NOT be advertised.
+        assert all(a["platform"] == "windows"
+                   for a in by_id["aria2c"]["assets"])
         # Lockfile download cap is carried into the manifest.
         assert by_id["ffmpeg"]["assets"][0]["max_bytes"] == 268435456
         # URL-smuggling inputs are refused.
@@ -292,6 +307,44 @@ def main():
         fallbacks.update(re.findall(r'"(0\.\d+\.\d+)"', src))
     assert len(fallbacks) == 1, \
         f"dev fallback versions disagree: {fallbacks}"
+
+    # macOS packaging guards (0.1.5): both Mac FFmpeg arches pinned in
+    # the lockfile, GPL text shipped into the bundle, deployment
+    # target + arch assertions in the build script, dual-arch jobs in
+    # CI/release, and the release draft covering the Mac assets.
+    ff_lock = [c for c in lock["components"] if c["id"] == "ffmpeg"][0]
+    for asset in ff_lock["assets"]:
+        assert asset["status"] == "pinned", asset
+        assert fc.is_sha256(asset["sha256"]), asset
+        for extra in asset.get("extra_assets", []):
+            assert fc.is_sha256(extra["sha256"]), extra
+    aria_lock = [c for c in lock["components"] if c["id"] == "aria2c"][0]
+    assert all(a["status"] == "pending-pin" for a in aria_lock["assets"]
+               if a["platform"] == "darwin"), \
+        "Mac aria2c must stay pending-pin until verified"
+    gpl = read("packaging/macos/FFmpeg-LICENSE-GPLv3.txt")
+    assert "GNU GENERAL PUBLIC LICENSE" in gpl and "Version 3" in gpl
+    assert "FFmpeg-LICENSE-GPLv3.txt" in sh
+    assert 'ffmpeg/LICENSE' in sh
+    assert "CMAKE_OSX_DEPLOYMENT_TARGET=12.0" in sh
+    assert "MACOSX_DEPLOYMENT_TARGET=12.0" in sh
+    assert "lipo -archs" in sh and "arch mismatch" in sh
+    assert "pending-pin" not in sh, "stale pending-pin comment in build script"
+    verify = read("tools/verify_staging.py")
+    assert '"ffmpeg/ffmpeg", "ffmpeg/ffprobe", "ffmpeg/LICENSE"' in verify
+    release_yml = read(".github/workflows/release.yml")
+    assert "arch: [arm64, amd64]" in release_yml
+    assert "runs-on: macos-14" in release_yml
+    assert "WCD-*-macos-*.zip" in release_yml
+    assert "needs: [windows, manifest]" in release_yml
+    assert "draft: true" in release_yml
+    assert "xattr -cr" in release_yml
+    ci_yml = read(".github/workflows/ci.yml")
+    assert "arch: [arm64, amd64]" in ci_yml
+    assert "--skip-ffmpeg-dev" not in ci_yml, \
+        "CI macos job must build the real bundle, not the dev bundle"
+    assert "wcd-macos-package-arm64" in ci_yml
+    assert "ffmpeg/LICENSE" in ci_yml
 
     print("packaging tools self-tests OK")
     return 0

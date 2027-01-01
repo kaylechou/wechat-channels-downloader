@@ -1,5 +1,6 @@
 #pragma once
-// 偏好设置存储：保存目录 / 仅音频 / 清晰度 / 首次合规提示标记。
+// 偏好设置存储：保存目录 / 仅音频 / 清晰度 / 文件名模板 / 音频格式 /
+// 写入元数据 / 下载连接数 / 完成通知 / 首次合规提示标记。
 // 只负责读写 QSettings 与保存目录校验，不碰界面控件。
 #include <QString>
 
@@ -12,6 +13,13 @@ struct AppSettings {
     QString imageDir;  // 图片（封面）下载路径
     bool audioOnly = false;
     QString quality = QStringLiteral("best");
+    // 文件名模板：占位符 {title}{author}{date}{quality} 由核心展开；
+    // 留空时界面按 {title} 发送（见 downloadSelected）。
+    QString nameTemplate = QStringLiteral("{title}-{author}-{date}");
+    QString audioFormat = QStringLiteral("m4a"); // m4a/mp3/wav/flac
+    bool writeMetadata = true;                   // 写入标题/作者等元数据
+    int connections = 4;                         // 下载连接数 1/4/8
+    bool notifyOnComplete = true;                // 下载完成系统通知
 };
 
 class SettingsStore {

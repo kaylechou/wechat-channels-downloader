@@ -1,5 +1,30 @@
 # Changelog
 
+## 未发布（0.1.5 借鉴 res-downloader 可用项，用户定先问再发）
+- [task] 任务中心：暂停/继续/取消/重试/删除记录，持久历史
+  （数据目录 task-history-*.json，0600；中断任务重启后为已暂停
+  可续传；历史含续传所需媒体地址/decodeKey，诊断不含）。
+- [download] 媒体多连接 Range 分片（连接数可选 1/4/8，不支持
+  Range/小文件自动回退单连接，分片状态落盘可续传）；
+  文件名模板 {title}{author}{date}{quality}。
+- [media] 音频格式 m4a/mp3/wav/flac 可选；可选把标题/作者/封面
+  写入输出元数据（失败只警告不丢媒体）。
+- [ui] 捕获封面缩略图+详情面板、搜索、多选下载、删除捕获；
+  任务行操作与菜单同步；模板/格式/元数据/连接数设置持久化。
+- 不借鉴：插件/多站点/HLS 直播/分享链接解析（与个人备份定位
+  冲突）；体积瘦身（与 FFmpeg 官方原版随包定案冲突）。
+- [packaging/macOS] Mac 包同步完成（未发版，先问再发）：FFmpeg 9.1
+  双架构哈希钉入 components.lock.json（amd64 evermeet.cx、arm64
+  改 Martin Riedl 原生 GPL 构建——osxexperts.net 不可达；aria2c
+  Mac 保持 pending-pin 不随包，核心原生分片兜底）；Mac zip 无
+  LICENSE，官方 COPYING.GPLv3 随包补齐 ffmpeg/LICENSE；
+  build-macos.sh 部署目标 12.0 + lipo 架构断言；release.yml 加
+  macos 双架构 matrix + manifest 合并 job（SHA256SUMS 覆盖全部
+  资产，仍草稿先问再发）；ci.yml macos 改双架构真构建、冒烟用
+  arm64 真包断言 ffmpeg/ffprobe/LICENSE；组件清单/核心安装器
+  支持 extra_assets 双归档（逐归档验哈希）。未签名未公证，
+  首次右键打开或 xattr -cr；真机 Gatekeeper/微信捕获未验。
+
 ## 0.1.4（2027-01-01 发布）
 - [四绿] 微信版本灯：弃 PowerShell $args 探针（参数根本传不进去、
   版本恒未知），改纯 Go 解析 PE 版本资源 + 注册表 DisplayVersion

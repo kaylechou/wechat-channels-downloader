@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.21)
 # -ldflags -X api.Version、NSIS /DVERSION 同值）；未传时用本地
 # 开发兜底。曾三处写死 0.1.0，0.1.2 包安装后仍显示 0.1.0。
 if(NOT DEFINED WCD_VERSION OR WCD_VERSION STREQUAL "")
-    set(WCD_VERSION "0.1.4")
+    set(WCD_VERSION "0.1.5")
 endif()
 # project(VERSION) 只接受数字点分，预发布后缀（如 0.0.0-ci）剥掉；
 # 完整字符串经 WCD_VERSION 宏进界面标题/关于版本。
@@ -53,6 +53,7 @@ add_executable(WeChatChannelsDownloader WIN32 MACOSX_BUNDLE
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/MainWindowOperations.cpp
+    src/ui/MainWindowLibrary.cpp
     src/ui/GlassStyle.h
     src/ui/GlassStyle.cpp
     src/ui/StatusLight.h

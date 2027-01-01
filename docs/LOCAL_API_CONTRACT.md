@@ -73,8 +73,11 @@
 | GET | `/api/health` | 版本/build、ffmpeg 可用性、代理是否在跑。并发豁免 |
 | GET | `/api/detect` | 环境检测报告（微信/渲染路径/CA 存在与信任分开报）+ 实时捕获状态 |
 | GET | `/api/captures` | 已捕获列表（`items` 与 `captures` 双写同值） |
-| GET | `/api/tasks` | 下载任务列表（`items` 与 `tasks` 双写同值） |
-| POST | `/api/download` | `{capture_id, mode, video_dir, audio_dir, image_dir, save_dir?, quality}` 入队下载；三类路径各自独立，缺省回退 save_dir |
+| GET | `/api/tasks` | 下载任务列表（`items` 与 `tasks` 双写同值）；含 author/cover_url/downloaded_bytes/total_bytes/warning，status 含 paused/cancelled；历史持久化在数据目录 `task-history-*.json`（0600，含续传所需地址/key，诊断不含） |
+| POST | `/api/download` | `{capture_id, mode, video_dir, audio_dir, image_dir, save_dir?, quality, name_template?, audio_format?(m4a/mp3/wav/flac), write_metadata?, connections?(0-16)}` 入队下载；三类路径各自独立，缺省回退 save_dir；模板占位符 `{title}{author}{date}{quality}` |
+| POST | `/api/tasks/{id}/{pause\|resume\|cancel\|retry}` | 任务中心操作（0.1.5）；状态不允许时 409；暂停/取消保留 .part 与分片状态，继续/重试同 id 续传 |
+| DELETE | `/api/tasks/{id}` | 删除任务记录（进行中 409，先暂停/取消）；不删已下载文件 |
+| DELETE | `/api/captures/{id}` | 删除捕获记录 |
 | POST | `/api/proxy/start` | `{port?, install_trust?, set_system_proxy?}` 开始捕获（事务，见下） |
 | POST | `/api/proxy/stop` | 还原系统代理（验证后）再停代理 |
 | POST | `/api/diag` | 导出脱敏诊断报告，返回路径与报告本体 |

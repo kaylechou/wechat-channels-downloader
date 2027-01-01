@@ -1,5 +1,8 @@
 #include "ui/Format.h"
 
+#include <QDateTime>
+#include <QStringList>
+
 namespace wcd::format {
 
 // 列表接口既可能直接返回 JSON 数组，也可能返回 {captures:[...]} 这类包装对象，两种都认。
@@ -85,6 +88,87 @@ QString formatProgress(const QJsonValue &v)
 QString orDash(const QString &s)
 {
     return s.trimmed().isEmpty() ? QStringLiteral("—") : s.trimmed();
+}
+
+QString taskStatusLabel(const QString &status)
+{
+    const QString s = status.trimmed();
+    if (s == QStringLiteral("queued"))
+        return QStringLiteral("排队中");
+    if (s == QStringLiteral("downloading"))
+        return QStringLiteral("下载中");
+    if (s == QStringLiteral("decrypting"))
+        return QStringLiteral("解密中");
+    if (s == QStringLiteral("extracting"))
+        return QStringLiteral("提取音频中");
+    if (s == QStringLiteral("paused"))
+        return QStringLiteral("已暂停");
+    if (s == QStringLiteral("done"))
+        return QStringLiteral("已完成");
+    if (s == QStringLiteral("failed"))
+        return QStringLiteral("失败");
+    if (s == QStringLiteral("cancelled") || s == QStringLiteral("canceled"))
+        return QStringLiteral("已取消");
+    return orDash(s);
+}
+
+QString formatDateTime(const QString &raw)
+{
+    const QString s = raw.trimmed();
+    if (s.isEmpty())
+        return QStringLiteral("—");
+    QDateTime dt = QDateTime::fromString(s, Qt::ISODateWithMs);
+    if (!dt.isValid())
+        dt = QDateTime::fromString(s, Qt::ISODate);
+    if (!dt.isValid())
+        return s;
+    return dt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
+QString formatDownloaded(qint64 downloadedBytes, qint64 totalBytes)
+{
+    if (downloadedBytes <= 0 && totalBytes <= 0)
+        return QString();
+    if (totalBytes > 0)
+        return QStringLiteral("%1 / %2")
+            .arg(formatBytes(downloadedBytes), formatBytes(totalBytes));
+    return formatBytes(downloadedBytes);
+}
+
+qint64 captureSizeBytes(const QJsonObject &item)
+{
+    qint64 size = static_cast<qint64>(item.value(QStringLiteral("size_bytes")).toDouble());
+    if (size <= 0)
+        size = static_cast<qint64>(item.value(QStringLiteral("file_size")).toDouble());
+    return size;
+}
+
+QString specSummary(const QJsonObject &item)
+{
+    QStringList parts;
+    const QJsonArray specs = item.value(QStringLiteral("specs")).toArray();
+    for (const QJsonValue &value : specs) {
+        const QJsonObject spec = value.toObject();
+        QString label = spec.value(QStringLiteral("label")).toString().trimmed();
+        if (label.isEmpty()) {
+            const int width = spec.value(QStringLiteral("width")).toInt();
+            const int height = spec.value(QStringLiteral("height")).toInt();
+            if (width > 0 && height > 0)
+                label = QStringLiteral("%1x%2").arg(width).arg(height);
+            else
+                label = spec.value(QStringLiteral("spec_id")).toString().trimmed();
+        }
+        if (label.isEmpty())
+            continue;
+        const qint64 fileSize =
+            static_cast<qint64>(spec.value(QStringLiteral("file_size")).toDouble());
+        if (fileSize > 0)
+            label += QStringLiteral(" · ") + formatBytes(fileSize);
+        parts << label;
+    }
+    if (!parts.isEmpty())
+        return parts.join(QStringLiteral("、"));
+    return orDash(item.value(QStringLiteral("quality_label")).toString());
 }
 
 } // namespace wcd::format

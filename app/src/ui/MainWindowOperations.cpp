@@ -16,7 +16,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QHash>
 #include <QLabel>
+#include <QList>
+#include <QModelIndexList>
+#include <QPair>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPointer>
@@ -29,6 +33,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVector>
+
+#include <algorithm>
+#include <memory>
 
 namespace wcd {
 
@@ -172,63 +179,15 @@ void MainWindow::refreshCaptures(bool quiet)
                     return;
                 }
                 const QJsonArray items = format::extractArray(doc, {"captures", "items", "list"});
-                // 增量更新：AppStateStore 逐行指纹比对，只填变化行；
-                // 复用已有单元格、只改变化的文本，保留选中与滚动位置，
-                // 关重绘防轮询闪烁（I-01/I-02）。
+                // 指纹比对判变化：没变化不重渲染（防轮询闪烁、保选中/滚动）；
+                // 有变化存全量数组后统一渲染（搜索过滤在渲染时套）。
                 bool countChanged = false;
                 const QVector<int> changedRows =
                     m_state->applyCaptures(items, &countChanged);
-                const QString keepId = selectedCaptureId();
-                const int scrollPos = m_capturesTable->verticalScrollBar()->value();
-                m_capturesTable->setUpdatesEnabled(false);
-                if (m_capturesTable->rowCount() != items.size())
-                    m_capturesTable->setRowCount(items.size());
-                int restoreRow = -1;
-                for (int row = 0; row < items.size(); ++row) {
-                    if (!countChanged && !changedRows.contains(row)) {
-                        // 未变化行只确认选中行位置，不重填单元格。
-                        if (!keepId.isEmpty() &&
-                            items.at(row).toObject().value(QStringLiteral("id")).toString() ==
-                                keepId)
-                            restoreRow = row;
-                        continue;
-                    }
-                    const QJsonObject item = items.at(row).toObject();
-                    const QString id = item.value(QStringLiteral("id")).toString();
-                    if (!keepId.isEmpty() && id == keepId)
-                        restoreRow = row;
-                    QString duration = format::formatDuration(item.value(QStringLiteral("duration_sec")));
-                    if (item.value(QStringLiteral("duration_estimated")).toBool() &&
-                        duration != QStringLiteral("—"))
-                        duration += QStringLiteral("（估）");
-                    const QStringList cells = {
-                        format::orDash(id),
-                        format::orDash(item.value(QStringLiteral("title")).toString()),
-                        format::orDash(item.value(QStringLiteral("author")).toString()),
-                        duration,
-                        format::orDash(item.value(QStringLiteral("quality_label")).toString()),
-                        format::formatBytes(static_cast<qint64>(
-                            item.value(QStringLiteral("size_bytes")).toDouble())),
-                        format::orDash(item.value(QStringLiteral("captured_at")).toString()),
-                    };
-                    for (int col = 0; col < cells.size(); ++col) {
-                        QTableWidgetItem *cell = m_capturesTable->item(row, col);
-                        if (!cell) {
-                            cell = new QTableWidgetItem();
-                            cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
-                            m_capturesTable->setItem(row, col, cell);
-                        }
-                        if (cell->text() != cells.at(col))
-                            cell->setText(cells.at(col));
-                        if (col == 0 &&
-                            cell->data(Qt::UserRole).toString() != id)
-                            cell->setData(Qt::UserRole, id); // 下载时取 capture_id
-                    }
+                if (countChanged || !changedRows.isEmpty()) {
+                    m_captures = items;
+                    renderCapturesTable();
                 }
-                if (restoreRow >= 0)
-                    m_capturesTable->selectRow(restoreRow);
-                m_capturesTable->verticalScrollBar()->setValue(scrollPos);
-                m_capturesTable->setUpdatesEnabled(true);
                 if (!quiet)
                     log(QStringLiteral("捕获列表已刷新，共 %1 条。").arg(items.size()));
             });
@@ -245,80 +204,52 @@ void MainWindow::refreshTasks(bool quiet)
                     return;
                 }
                 const QJsonArray items = format::extractArray(doc, {"tasks", "items", "list"});
-                // 同捕获列表：增量更新（只填变化行）+ 保留选中/滚动 + 关重绘防闪烁。
-                bool countChanged = false;
-                const QVector<int> changedRows = m_state->applyTasks(items, &countChanged);
-                QString keepId;
-                const int curRow = m_tasksTable->currentRow();
-                if (curRow >= 0 && m_tasksTable->item(curRow, 0))
-                    keepId = m_tasksTable->item(curRow, 0)->text();
-                const int scrollPos = m_tasksTable->verticalScrollBar()->value();
-                m_tasksTable->setUpdatesEnabled(false);
-                if (m_tasksTable->rowCount() != items.size())
-                    m_tasksTable->setRowCount(items.size());
-                int restoreRow = -1;
-                for (int row = 0; row < items.size(); ++row) {
-                    if (!countChanged && !changedRows.contains(row)) {
-                        if (!keepId.isEmpty() &&
-                            format::orDash(items.at(row)
-                                               .toObject()
-                                               .value(QStringLiteral("id"))
-                                               .toString()) == keepId)
-                            restoreRow = row;
-                        continue;
-                    }
-                    const QJsonObject item = items.at(row).toObject();
+                // 完成跃迁检测（通知用）：首轮只建基线，历史已完成不通知；
+                // 之后新出现即已完成（两次轮询间下完）同样通知。
+                QHash<QString, QString> nextStatuses;
+                QList<QPair<QString, QString>> completed; // 标题, 产物路径
+                for (const QJsonValue &value : items) {
+                    const QJsonObject item = value.toObject();
                     const QString id = item.value(QStringLiteral("id")).toString();
-                    if (!keepId.isEmpty() && format::orDash(id) == keepId)
-                        restoreRow = row;
-                    const QString mode = item.value(QStringLiteral("mode")).toString();
                     const QString status = item.value(QStringLiteral("status")).toString();
-                    const QString error = item.value(QStringLiteral("error")).toString().trimmed();
-                    const QString outputPath =
-                        item.value(QStringLiteral("output_path")).toString().trimmed();
-                    // 产物/失败原因：失败显示原因，成功显示产物路径，其余显示保存目录。
-                    QString detail = outputPath;
-                    if (status == QStringLiteral("failed") && !error.isEmpty())
-                        detail = error;
-                    else if (detail.isEmpty())
-                        detail = item.value(QStringLiteral("save_dir")).toString();
-                    const QStringList cells = {
-                        format::orDash(id),
-                        format::orDash(item.value(QStringLiteral("title")).toString()),
-                        mode == QStringLiteral("audio") ? QStringLiteral("仅音频")
-                        : mode == QStringLiteral("video_audio") ? QStringLiteral("视频+音频")
-                                                                : QStringLiteral("视频"),
-                        format::formatProgress(item.value(QStringLiteral("progress"))),
-                        format::orDash(status),
-                        format::formatSpeed(item),
-                        format::orDash(detail),
-                    };
-                    for (int col = 0; col < cells.size(); ++col) {
-                        QTableWidgetItem *cell = m_tasksTable->item(row, col);
-                        if (!cell) {
-                            cell = new QTableWidgetItem();
-                            cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
-                            m_tasksTable->setItem(row, col, cell);
+                    if (id.isEmpty())
+                        continue;
+                    nextStatuses.insert(id, status);
+                    if (m_taskBaselineDone && status == QStringLiteral("done") &&
+                        m_taskStatuses.value(id) != QStringLiteral("done")) {
+                        QString outputPath =
+                            item.value(QStringLiteral("output_path")).toString().trimmed();
+                        if (outputPath.isEmpty()) {
+                            const QJsonArray outFiles =
+                                item.value(QStringLiteral("out_files")).toArray();
+                            if (!outFiles.isEmpty())
+                                outputPath = outFiles.first().toString().trimmed();
                         }
-                        if (cell->text() != cells.at(col))
-                            cell->setText(cells.at(col));
-                        if (col == cells.size() - 1) {
-                            const QString tip = detail.isEmpty() ? QString() : detail;
-                            if (cell->toolTip() != tip)
-                                cell->setToolTip(tip); // 长路径/长错误悬停看全文
-                        }
+                        completed.append(
+                            {item.value(QStringLiteral("title")).toString(), outputPath});
                     }
                 }
-                if (restoreRow >= 0)
-                    m_tasksTable->selectRow(restoreRow);
-                m_tasksTable->verticalScrollBar()->setValue(scrollPos);
-                m_tasksTable->setUpdatesEnabled(true);
+                m_taskStatuses = nextStatuses;
+                m_taskBaselineDone = true;
+                for (const auto &done : completed) {
+                    log(QStringLiteral("下载完成：%1%2")
+                            .arg(format::orDash(done.first),
+                                 done.second.isEmpty()
+                                     ? QString()
+                                     : QStringLiteral("（%1）").arg(done.second)));
+                    notifyTaskCompleted(done.first, done.second);
+                }
+                bool countChanged = false;
+                const QVector<int> changedRows = m_state->applyTasks(items, &countChanged);
+                if (countChanged || !changedRows.isEmpty()) {
+                    m_tasks = items;
+                    renderTasksTable();
+                }
                 if (!quiet)
                     log(QStringLiteral("任务列表已刷新，共 %1 条。").arg(items.size()));
             });
 }
 
-// ---- 操作 ----
 
 void MainWindow::setCapturingUi(bool capturing)
 {
@@ -391,18 +322,38 @@ QString MainWindow::selectedCaptureId() const
     const QTableWidgetItem *cell = m_capturesTable->item(row, 0);
     if (!cell)
         return QString();
-    const QString id = cell->data(Qt::UserRole).toString();
-    return id.isEmpty() ? cell->text() : id;
+    return cell->data(Qt::UserRole).toString(); // 封面格 UserRole 存 capture_id
+}
+
+QStringList MainWindow::selectedCaptureIds() const
+{
+    QStringList ids;
+    const QModelIndexList rows = m_capturesTable->selectionModel()->selectedRows();
+    QList<int> rowNumbers;
+    for (const QModelIndex &index : rows)
+        rowNumbers << index.row();
+    std::sort(rowNumbers.begin(), rowNumbers.end());
+    for (int row : rowNumbers) {
+        const QTableWidgetItem *cell = m_capturesTable->item(row, 0);
+        if (!cell)
+            continue;
+        const QString id = cell->data(Qt::UserRole).toString();
+        if (!id.isEmpty() && !ids.contains(id))
+            ids << id;
+    }
+    return ids;
 }
 
 void MainWindow::downloadSelected(bool audioOnly)
 {
-    const QString captureId = selectedCaptureId();
-    if (captureId.isEmpty() || captureId == QStringLiteral("—")) {
+    const QStringList captureIds = selectedCaptureIds();
+    if (captureIds.isEmpty()) {
         QMessageBox::information(
             this, QStringLiteral("下载"),
-            QStringLiteral("请先在左侧「捕获到的视频」列表里选中一条视频。\n"
-                           "列表为空时，先点「开始捕获」，再到微信里播放视频号视频。"));
+            QStringLiteral("请先在左侧「捕获到的视频」列表里选中一条或多条视频"
+                           "（Ctrl/Shift 可多选）。\n"
+                           "列表为空时，先点「开始捕获」，再到微信里播放视频号视频；"
+                           "搜索过滤时先清空搜索框看看。"));
         return;
     }
     for (const auto &field : {qMakePair(QStringLiteral("视频下载路径"), m_videoDirEdit),
@@ -416,46 +367,82 @@ void MainWindow::downloadSelected(bool audioOnly)
         }
     }
     saveSettings();
-    // capture_id/mode/save_dir/quality 核心都会真正使用：quality 选清晰度
-    // 档位，save_dir 经 ~ 展开与可写校验后按目录分任务管理。
-    QJsonObject body;
-    body.insert(QStringLiteral("capture_id"), captureId);
-    body.insert(QStringLiteral("mode"),
-                audioOnly ? QStringLiteral("audio") : QStringLiteral("video"));
-    body.insert(QStringLiteral("save_dir"), m_videoDirEdit->text().trimmed());
-    body.insert(QStringLiteral("video_dir"), m_videoDirEdit->text().trimmed());
-    body.insert(QStringLiteral("audio_dir"), m_audioDirEdit->text().trimmed());
-    body.insert(QStringLiteral("image_dir"), m_imageDirEdit->text().trimmed());
-    body.insert(QStringLiteral("quality"), m_qualityCombo->currentData().toString());
+    // capture_id/mode/save_dir/quality 与新增的 name_template/audio_format/
+    // write_metadata/connections 核心都会真正使用；模板留空按 {title}。
+    const QString nameTemplate = m_nameTemplateEdit->text().trimmed().isEmpty()
+                                     ? QStringLiteral("{title}-{author}-{date}")
+                                     : m_nameTemplateEdit->text().trimmed();
+    QJsonObject baseBody;
+    baseBody.insert(QStringLiteral("mode"),
+                    audioOnly ? QStringLiteral("audio") : QStringLiteral("video"));
+    baseBody.insert(QStringLiteral("save_dir"), m_videoDirEdit->text().trimmed());
+    baseBody.insert(QStringLiteral("video_dir"), m_videoDirEdit->text().trimmed());
+    baseBody.insert(QStringLiteral("audio_dir"), m_audioDirEdit->text().trimmed());
+    baseBody.insert(QStringLiteral("image_dir"), m_imageDirEdit->text().trimmed());
+    baseBody.insert(QStringLiteral("quality"), m_qualityCombo->currentData().toString());
+    baseBody.insert(QStringLiteral("name_template"), nameTemplate);
+    baseBody.insert(QStringLiteral("audio_format"),
+                    m_audioFormatCombo->currentData().toString());
+    baseBody.insert(QStringLiteral("write_metadata"), m_writeMetadataCheck->isChecked());
+    baseBody.insert(QStringLiteral("connections"),
+                    m_connectionsCombo->currentData().toInt());
 
     m_downloadBusy = true;
     syncMenuState();
-    log(QStringLiteral("提交下载：capture_id=%1，模式=%2，清晰度=%3，视频路径=%4，音频路径=%5，图片路径=%6")
-            .arg(captureId, audioOnly ? QStringLiteral("仅音频") : QStringLiteral("视频"),
-                 m_qualityCombo->currentText(), m_videoDirEdit->text().trimmed(),
-                 m_audioDirEdit->text().trimmed(), m_imageDirEdit->text().trimmed()));
-    m_api->postJson(QStringLiteral("/api/download"), body,
-             [this](bool ok, const QJsonDocument &doc, const QByteArray &,
-                    const QString &error) {
-                 m_downloadBusy = false;
-                 syncMenuState();
-                 if (!ok) {
-                     log(QStringLiteral("提交下载失败：%1").arg(error));
-                     QMessageBox::warning(this, QStringLiteral("下载"),
-                                          QStringLiteral("提交下载失败：%1").arg(error));
-                     return;
-                 }
-                 const QJsonObject obj = doc.object();
-                 const QString taskId = obj.value(QStringLiteral("task_id")).toString();
-                 const QString applied =
-                     obj.value(QStringLiteral("quality_applied")).toString().trimmed();
-                 const QString saveDir = obj.value(QStringLiteral("save_dir")).toString().trimmed();
-                 log(QStringLiteral("下载任务已提交（任务 %1，实际清晰度 %2，保存目录 %3），"
-                                    "进度见右侧任务列表。")
-                         .arg(format::orDash(taskId), format::orDash(applied), format::orDash(saveDir)));
-                 refreshTasks(true);
-             });
+    log(QStringLiteral("提交下载 %1 条：模式=%2，清晰度=%3，文件名模板=%4，音频格式=%5，"
+                       "写入元数据=%6，连接数=%7，视频路径=%8，音频路径=%9，图片路径=%10")
+            .arg(captureIds.size())
+            .arg(audioOnly ? QStringLiteral("仅音频") : QStringLiteral("视频"),
+                 m_qualityCombo->currentText(), nameTemplate,
+                 m_audioFormatCombo->currentText(),
+                 m_writeMetadataCheck->isChecked() ? QStringLiteral("是")
+                                                   : QStringLiteral("否"))
+            .arg(m_connectionsCombo->currentData().toInt())
+            .arg(m_videoDirEdit->text().trimmed(), m_audioDirEdit->text().trimmed(),
+                 m_imageDirEdit->text().trimmed()));
+    // 多选逐条提交、全部回来才解忙；单条失败不挡其余，最后汇总报错。
+    auto remaining = std::make_shared<int>(captureIds.size());
+    auto failed = std::make_shared<int>(0);
+    for (const QString &captureId : captureIds) {
+        QJsonObject body = baseBody;
+        body.insert(QStringLiteral("capture_id"), captureId);
+        m_api->postJson(QStringLiteral("/api/download"), body,
+                 [this, captureId, remaining, failed](bool ok, const QJsonDocument &doc,
+                                                      const QByteArray &,
+                                                      const QString &error) {
+                     if (!ok) {
+                         ++(*failed);
+                         log(QStringLiteral("提交下载失败（capture_id=%1）：%2")
+                                 .arg(captureId, error));
+                     } else {
+                         const QJsonObject obj = doc.object();
+                         log(QStringLiteral("下载任务已提交（capture_id=%1，任务 %2，"
+                                            "实际清晰度 %3，保存目录 %4）。")
+                                 .arg(captureId,
+                                      format::orDash(
+                                          obj.value(QStringLiteral("task_id")).toString()),
+                                      format::orDash(obj.value(QStringLiteral("quality_applied"))
+                                                         .toString()
+                                                         .trimmed()),
+                                      format::orDash(obj.value(QStringLiteral("save_dir"))
+                                                         .toString()
+                                                         .trimmed())));
+                     }
+                     if (--(*remaining) == 0) {
+                         m_downloadBusy = false;
+                         syncMenuState();
+                         refreshTasks(true);
+                         if (*failed > 0)
+                             QMessageBox::warning(
+                                 this, QStringLiteral("下载"),
+                                 QStringLiteral("%1 条提交失败，原因见日志最后几行；"
+                                                "成功的已在右侧任务列表。")
+                                     .arg(*failed));
+                     }
+                 });
+    }
 }
+
 
 void MainWindow::uninstallCertAndRestoreNetwork()
 {

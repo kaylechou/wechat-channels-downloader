@@ -26,6 +26,25 @@ AppSettings SettingsStore::load()
     out.saveDir = out.videoDir;
     out.audioOnly = settings.value(QStringLiteral("audioOnly"), false).toBool();
     out.quality = settings.value(QStringLiteral("quality"), QStringLiteral("best")).toString();
+    out.nameTemplate =
+        settings.value(QStringLiteral("nameTemplate"), QStringLiteral("{title}-{author}-{date}"))
+            .toString()
+            .trimmed();
+    if (out.nameTemplate.isEmpty())
+        out.nameTemplate = QStringLiteral("{title}-{author}-{date}");
+    // 枚举型设置读回时校验：旧值/手改坏值一律回退默认，不把非法值发给核心。
+    out.audioFormat =
+        settings.value(QStringLiteral("audioFormat"), QStringLiteral("m4a")).toString();
+    if (out.audioFormat != QStringLiteral("m4a") &&
+        out.audioFormat != QStringLiteral("mp3") &&
+        out.audioFormat != QStringLiteral("wav") &&
+        out.audioFormat != QStringLiteral("flac"))
+        out.audioFormat = QStringLiteral("m4a");
+    out.writeMetadata = settings.value(QStringLiteral("writeMetadata"), true).toBool();
+    out.connections = settings.value(QStringLiteral("connections"), 4).toInt();
+    if (out.connections != 1 && out.connections != 4 && out.connections != 8)
+        out.connections = 4;
+    out.notifyOnComplete = settings.value(QStringLiteral("notifyOnComplete"), true).toBool();
     return out;
 }
 
@@ -38,6 +57,14 @@ void SettingsStore::save(const AppSettings &settings)
     store.setValue(QStringLiteral("saveDir"), settings.videoDir.trimmed());
     store.setValue(QStringLiteral("audioOnly"), settings.audioOnly);
     store.setValue(QStringLiteral("quality"), settings.quality);
+    store.setValue(QStringLiteral("nameTemplate"),
+                   settings.nameTemplate.trimmed().isEmpty()
+                       ? QStringLiteral("{title}-{author}-{date}")
+                       : settings.nameTemplate.trimmed());
+    store.setValue(QStringLiteral("audioFormat"), settings.audioFormat);
+    store.setValue(QStringLiteral("writeMetadata"), settings.writeMetadata);
+    store.setValue(QStringLiteral("connections"), settings.connections);
+    store.setValue(QStringLiteral("notifyOnComplete"), settings.notifyOnComplete);
 }
 
 bool SettingsStore::complianceNoticeShown()

@@ -239,6 +239,75 @@ func TestInstallComponentSwapAndRollback(t *testing.T) {
 	}
 }
 
+// Mac FFmpeg ships ffmpeg/ffprobe as two separate zips: the extra
+// archive must be downloaded, hash-verified and extracted into the
+// same component dir, and an unpinned/colliding extra must be refused.
+func TestInstallComponentExtraAssets(t *testing.T) {
+	exeName, probeName := "ffmpeg", "ffprobe"
+	if runtime.GOOS == "windows" {
+		exeName, probeName = "ffmpeg.exe", "ffprobe.exe"
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBytes, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WCD_UPDATE_TEST_FAKE_FFMPEG", "1")
+	mainZip, mainSum := makeZip(t, map[string]string{exeName: string(selfBytes)})
+	probeZip, probeSum := makeZip(t, map[string]string{probeName: string(selfBytes)})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "ffprobe") {
+			w.Write(probeZip)
+			return
+		}
+		w.Write(mainZip)
+	}))
+	defer srv.Close()
+	useTestTransport(t, srv)
+
+	root := t.TempDir()
+	comp := &Component{ID: "ffmpeg", Version: "9.1", DefaultPolicy: PolicyNotify}
+	asset := &ComponentAsset{
+		Platform: runtime.GOOS, Arch: runtime.GOARCH,
+		URLs: []string{"https://components.example/ffmpeg.zip"}, SHA256: mainSum,
+		Archive: "zip", Extract: map[string]string{exeName: exeName},
+		SmokeArgs: []string{"-version"}, SmokeContains: "ffmpeg version 9.1",
+		ExtraAssets: []ComponentExtraAsset{{
+			URLs: []string{"https://components.example/ffprobe.zip"}, SHA256: probeSum,
+			Archive: "zip", Extract: map[string]string{probeName: probeName},
+		}},
+	}
+	res, err := InstallComponent(context.Background(), comp, asset, root)
+	if err != nil {
+		t.Fatalf("install with extra asset failed: %v", err)
+	}
+	for _, name := range []string{exeName, probeName} {
+		if _, err := os.Stat(filepath.Join(root, "ffmpeg", name)); err != nil {
+			t.Errorf("installed file missing: %s", name)
+		}
+	}
+	if len(res.Files) != 2 {
+		t.Errorf("files = %v, want ffmpeg+ffprobe", res.Files)
+	}
+	// Unpinned extra hash and colliding destination must fail Validate.
+	bad := *asset
+	bad.ExtraAssets = []ComponentExtraAsset{{
+		URLs: []string{"https://components.example/ffprobe.zip"}, SHA256: "",
+		Archive: "zip", Extract: map[string]string{probeName: probeName},
+	}}
+	if err := bad.Validate(); err == nil {
+		t.Error("unpinned extra asset must be refused")
+	}
+	bad.ExtraAssets[0].SHA256 = probeSum
+	bad.ExtraAssets[0].Extract = map[string]string{probeName: exeName}
+	if err := bad.Validate(); err == nil {
+		t.Error("colliding extract destination must be refused")
+	}
+}
+
 func TestDownloadVerifiedOversizeAndMirrorFallback(t *testing.T) {
 	good := []byte("hello component")
 	sum := sha256.Sum256(good)

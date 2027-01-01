@@ -26,7 +26,7 @@ int main(int argc, char *argv[])
     // scripts, same value as core api.Version / NSIS /DVERSION).
     QApplication::setApplicationVersion(QStringLiteral(WCD_VERSION));
 #else
-    QApplication::setApplicationVersion(QStringLiteral("0.1.4")); // 本地开发兜底
+    QApplication::setApplicationVersion(QStringLiteral("0.1.5")); // 本地开发兜底
 #endif
 
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icon.png")));

@@ -32,6 +32,17 @@ QGroupBox::title {
 }
 QLabel { color: #eaf4ff; background: transparent; }
 QLabel#statusValue { color: #cfe9ff; font-weight: normal; }
+/* 捕获详情面板：封面框深底描边（占位图同底色），标题加粗放大，
+   元信息与条数用次级浅蓝，避免与正文抢层级。 */
+QLabel#detailCover {
+    background: rgba(6, 22, 52, 0.65);
+    border: 1px solid rgba(140, 200, 255, 0.35);
+    border-radius: 10px;
+    color: #8fb8dd;
+}
+QLabel#detailTitle { color: #ffffff; font-size: 15px; font-weight: bold; }
+QLabel#detailMeta { color: #cfe9ff; }
+QLabel#captureCount { color: #8fd8ff; }
 QPushButton {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 rgba(120, 210, 255, 0.38), stop:1 rgba(40, 110, 220, 0.38));

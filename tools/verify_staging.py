@@ -39,7 +39,7 @@ REQUIRED = {
     ],
     "darwin": [
         "WeChatChannelsDownloader", "wcd",
-        "ffmpeg/ffmpeg", "ffmpeg/ffprobe",
+        "ffmpeg/ffmpeg", "ffmpeg/ffprobe", "ffmpeg/LICENSE",
         "rules/channels-rules.json", "components-provenance.json",
     ],
     "linux": [
