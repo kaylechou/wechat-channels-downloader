@@ -45,6 +45,9 @@
    更新选线 Enzonic/pluwen 镜像基址发版时配置（代码不猜 URL）。
 
 ## 待定
-- 仓库名与公开/私有；parse_sph 分享链接解析是否纳入（元宝 cookie 路线
+- 仓库已建（2027-01-01 用户授权自定）：公开仓库
+  kaylechou/wechat-channels-downloader，main 首推 57 个源码文件
+  （hidden_files/、files/、构建产物与证书私钥不进仓库，见 .gitignore）。
+  parse_sph 分享链接解析是否纳入（元宝 cookie 路线
   涉及第三方登录态，默认不做，除非用户明确要）。
 - Mac 版排期（核心已可交叉编译，证书/代理已写 macOS 路径，未真机验）。
