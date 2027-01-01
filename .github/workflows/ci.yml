@@ -188,7 +188,9 @@ jobs:
   macos-qt:
     # Real .app build (pinned FFmpeg included) for both arches on an
     # Apple Silicon runner; amd64 is cross-built and build-macos.sh
-    # asserts every shipped executable's arch via lipo. Runs on
+    # asserts every shipped executable's arch via lipo (macos-latest
+    # is arm64; the macos-14 label no longer allocates a runner --
+    # jobs were cancelled instantly, run 53161554862). Runs on
     # dispatch/tags only (FFmpeg download, cached by lockfile hash;
     # evermeet.cx may rate-limit runners with 429 -- a fetch failure
     # fails the job honestly, hashes are never bypassed).
@@ -197,7 +199,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [arm64, amd64]
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5

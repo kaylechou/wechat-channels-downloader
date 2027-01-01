@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -99,11 +100,13 @@ func TestPauseResumeAndHistory(t *testing.T) {
 		t.Fatalf("paused bytes=%d total=%d", paused.DownloadedBytes, len(body))
 	}
 	// History file exists, 0600, and a fresh manager restores paused.
+	// Windows has no Unix mode bits (Go reports 0666 for writable
+	// files), so the exact-perm assertion only applies off Windows.
 	fi, err := os.Stat(hist)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("history perm=%v want 0600", fi.Mode().Perm())
 	}
 	m2 := testManager(dir)

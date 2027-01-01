@@ -590,7 +590,7 @@ void MainWindow::pumpCoverQueue()
         if (m_coverCache.contains(url) || m_coverFailed.contains(url))
             continue;
         m_coverPending.insert(url);
-        QNetworkRequest request(QUrl(url));
+        QNetworkRequest request{QUrl(url)}; // braces: () is a function decl
         request.setTransferTimeout(8000);
         // 封面是微信 CDN 直连：不带核心 token（token 只发回环核心），
         // 带应用 UA 即可；失败占位，不重试不刷日志（URL 可能带签名）。

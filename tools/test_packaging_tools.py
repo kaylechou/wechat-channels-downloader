@@ -334,7 +334,7 @@ def main():
     assert '"ffmpeg/ffmpeg", "ffmpeg/ffprobe", "ffmpeg/LICENSE"' in verify
     release_yml = read(".github/workflows/release.yml")
     assert "arch: [arm64, amd64]" in release_yml
-    assert "runs-on: macos-14" in release_yml
+    assert "runs-on: macos-latest" in release_yml
     assert "WCD-*-macos-*.zip" in release_yml
     assert "needs: [windows, manifest]" in release_yml
     assert "draft: true" in release_yml
