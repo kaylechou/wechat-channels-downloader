@@ -68,7 +68,7 @@ Function .onInit
   nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq WeChatChannelsDownloader.exe" | find /I "WeChatChannelsDownloader.exe"'
   Pop $0
   ${If} $0 == 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION /SD IDOK "微信视频号下载助手正在运行，请先退出再安装/升级。"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "微信视频号下载助手正在运行，请先退出再安装/升级。" /SD IDOK
     Abort
   ${EndIf}
 FunctionEnd
@@ -119,9 +119,9 @@ Section "Uninstall"
       StrCpy $1 "无法运行 wcd.exe"
     ${EndIf}
     ${If} $1 == 0
-      MessageBox MB_OK|MB_ICONEXCLAMATION /SD IDOK "自动还原未完全成功（cleanup 退出码 $0），但证书信任已撤销。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置。"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（cleanup 退出码 $0），但证书信任已撤销。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置。" /SD IDOK
     ${Else}
-      MessageBox MB_OK|MB_ICONEXCLAMATION /SD IDOK "自动还原未完全成功（cleanup 退出码 $0，ca uninstall 退出码 $1）。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置；$\n并在证书管理器（当前用户 → 受信任的根证书颁发机构）中删除 WCD Local CA（如仍存在）。"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "自动还原未完全成功（cleanup 退出码 $0，ca uninstall 退出码 $1）。$\n请检查：Windows 设置 → 网络和 Internet → 代理，确认代理已关闭或恢复为你原来的设置；$\n并在证书管理器（当前用户 → 受信任的根证书颁发机构）中删除 WCD Local CA（如仍存在）。" /SD IDOK
     ${EndIf}
   ${EndIf}
 
@@ -136,7 +136,7 @@ Section "Uninstall"
   ; 3) Program files. User data (~\.wcd: CA, settings, diag) and downloads
   ;    are kept unless the user explicitly chooses to delete data.
   RMDir /r "$INSTDIR"
-  MessageBox MB_YESNO|MB_ICONQUESTION /SD IDNO "是否同时删除本机数据（$PROFILE\.wcd，含本地证书与设置）？$\n已下载的视频不在此目录，不受影响。" IDNO keepData
+  MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除本机数据（$PROFILE\.wcd，含本地证书与设置）？$\n已下载的视频不在此目录，不受影响。" /SD IDNO IDNO keepData
     RMDir /r "$PROFILE\.wcd"
   keepData:
 SectionEnd
