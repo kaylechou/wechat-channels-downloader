@@ -295,7 +295,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'ca ensure failed' }
           $caCrt = Join-Path $HOME '.wcd\ca\ca.crt'
           if (-not (Test-Path $caCrt)) { throw "ca.crt missing at $caCrt" }
-          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile($caCrt)
+          # CreateFromPemFile rejects this PEM on the runner's .NET;
+          # decode the base64 body explicitly instead.
+          $pem = Get-Content $caCrt -Raw
+          $b64 = ($pem -replace '-----BEGIN CERTIFICATE-----','' `
+            -replace '-----END CERTIFICATE-----','' -replace '\s','')
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+            [Convert]::FromBase64String($b64))
           "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
           certutil -user -addstore Root $caCrt | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'certutil addstore failed' }
