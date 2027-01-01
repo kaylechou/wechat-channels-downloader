@@ -253,7 +253,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: windows-package
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -303,10 +303,12 @@ jobs:
           $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
             [byte[]][Convert]::FromBase64String($b64))
           "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-          # -f: headless runner cannot answer the Root-store
-          # security-warning dialog (plant step hung, run 53169464479).
-          certutil -f -user -addstore Root $caCrt | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw 'certutil addstore failed' }
+          # certutil -addstore Root hangs on the security-warning
+          # dialog in a headless runner (even with -f; runs
+          # 53169464479/53171444290). Import-Certificate into the
+          # CurrentUser Root store does not prompt.
+          Import-Certificate -FilePath $caCrt `
+            -CertStoreLocation Cert:\CurrentUser\Root | Out-Host
           $inStore = Get-ChildItem Cert:\CurrentUser\Root |
             Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
           if (-not $inStore) { throw 'CA not in user Root store after addstore' }
@@ -366,7 +368,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: macos-qt
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
