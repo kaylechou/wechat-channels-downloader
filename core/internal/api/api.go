@@ -75,8 +75,10 @@ type Server struct {
 	DefaultSaveDir string
 	// UpdateRepo is the default GitHub owner/repo for update checks.
 	UpdateRepo string
-	// FFmpegManifestURL, when set, enables FFmpeg update checks. Empty means
-	// "not configured" and is reported as such, never as "up to date".
+	// FFmpegManifestURL is the FFmpeg update-check manifest source
+	// (WCD_FFMPEG_MANIFEST). Empty uses ffmpeg.DefaultManifestURL (this
+	// project's GitHub Release components manifest); a failed check is
+	// reported as unknown, never as "up to date".
 	FFmpegManifestURL string
 	// OnShutdown is invoked (async) after a successful POST /api/shutdown.
 	OnShutdown func()
@@ -1657,27 +1659,34 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		"assets": rel.Assets, "html_url": rel.HTMLURL, "repo": repo,
 		"ffmpeg_current_version": s.ffmpegVersion(r.Context()),
 	}
-	// FFmpeg update: only when a manifest source is configured. Otherwise
-	// report unknown explicitly instead of implying it is current.
-	if s.FFmpegManifestURL == "" {
+	// FFmpeg update check against the configured manifest source, or
+	// this project's release components manifest by default. This only
+	// displays version state; installing stays behind the signed
+	// manifest gate (ffmpeg.ApplyUpdate is not called from the API).
+	info, ferr := ffmpeg.CheckUpdate(ctx, s.ffmpegManifestURL())
+	if ferr != nil {
 		out["ffmpeg_has_update"] = nil
-		out["ffmpeg_error"] = "未配置 FFmpeg 更新清单源（WCD_FFMPEG_MANIFEST），无法检查 FFmpeg 更新"
+		out["ffmpeg_error"] = "检查 FFmpeg 更新失败: " + ferr.Error()
 	} else {
-		info, ferr := ffmpeg.CheckUpdate(ctx, s.FFmpegManifestURL)
-		if ferr != nil {
+		out["ffmpeg_latest_version"] = info.Version
+		cur := ffmpegVersionNumber(out["ffmpeg_current_version"].(string))
+		out["ffmpeg_has_update"] = cur != "" && update.IsNewer(cur, info.Version)
+		if cur == "" {
 			out["ffmpeg_has_update"] = nil
-			out["ffmpeg_error"] = "检查 FFmpeg 更新失败: " + ferr.Error()
-		} else {
-			out["ffmpeg_latest_version"] = info.Version
-			cur := ffmpegVersionNumber(out["ffmpeg_current_version"].(string))
-			out["ffmpeg_has_update"] = cur != "" && update.IsNewer(cur, info.Version)
-			if cur == "" {
-				out["ffmpeg_has_update"] = nil
-				out["ffmpeg_error"] = "本机 FFmpeg 版本未知，无法比较"
-			}
+			out["ffmpeg_error"] = "本机 FFmpeg 版本未知，无法比较"
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ffmpegManifestURL resolves the FFmpeg update-check source: the
+// configured WCD_FFMPEG_MANIFEST override, else the default release
+// components manifest.
+func (s *Server) ffmpegManifestURL() string {
+	if u := strings.TrimSpace(s.FFmpegManifestURL); u != "" {
+		return u
+	}
+	return ffmpeg.DefaultManifestURL
 }
 
 // ffmpegVersionNumber extracts "7.1" from "ffmpeg version 7.1.1-..." banners.

@@ -167,3 +167,203 @@ func TestRunReportsNameConstrained(t *testing.T) {
 		t.Fatalf("new CA must report constrained, no warning: %+v", rep)
 	}
 }
+
+// fakeDetectWindows fakes goos/runCmd/fileExists for detectWeChat. Canned
+// command output proves orchestration and parsing only, never real
+// Windows PowerShell/registry behaviour.
+func fakeDetectWindows(t *testing.T, handler func(name string, args []string) ([]byte, error), exists func(string) bool) *[][]string {
+	t.Helper()
+	oldCmd, oldOS, oldExists := runCmd, goos, fileExists
+	var calls [][]string
+	runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return handler(name, args)
+	}
+	goos = "windows"
+	fileExists = exists
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	t.Setenv("ProgramW6432", "")
+	t.Setenv("ProgramFiles(x86)", "")
+	t.Setenv("LOCALAPPDATA", "")
+	t.Cleanup(func() { runCmd, goos, fileExists = oldCmd, oldOS, oldExists })
+	return &calls
+}
+
+func TestParseProcessPaths(t *testing.T) {
+	paths, running := parseProcessPaths("Weixin|D:\\Apps\\Tencent\\Weixin\\Weixin.exe\r\nWeChat|D:\\Apps\\Tencent\\WeChat\\WeChat.exe\r\n")
+	if !running || len(paths) != 2 || paths[0] != `D:\Apps\Tencent\Weixin\Weixin.exe` {
+		t.Fatalf("custom install paths: running=%v paths=%v", running, paths)
+	}
+	// Path hidden (access denied): still running, no path.
+	paths, running = parseProcessPaths("Weixin|\r\n")
+	if !running || len(paths) != 0 {
+		t.Fatalf("hidden path must still be running: %v %v", running, paths)
+	}
+	// No process / unrelated lines: not running.
+	if _, running = parseProcessPaths(""); running {
+		t.Fatal("empty output must not be running")
+	}
+	if _, running = parseProcessPaths("explorer|C:\\Windows\\explorer.exe\n"); running {
+		t.Fatal("unrelated process must not count as WeChat running")
+	}
+}
+
+func TestParseRegValuesAndRegistryCandidates(t *testing.T) {
+	appPaths := "\r\nHKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Weixin.exe\r\n" +
+		"    (Default)    REG_SZ    D:\\My Apps\\Tencent\\Weixin\\Weixin.exe\r\n" +
+		"    Path    REG_SZ    D:\\My Apps\\Tencent\\Weixin\\\r\n"
+	vals := parseRegValues(appPaths)
+	if len(vals) != 2 || vals[0].Name != "(Default)" || vals[0].Value != `D:\My Apps\Tencent\Weixin\Weixin.exe` {
+		t.Fatalf("reg values parsed wrong: %+v", vals)
+	}
+	cands := registryCandidates(appPaths)
+	if len(cands) == 0 || cands[0] != `D:\My Apps\Tencent\Weixin\Weixin.exe` {
+		t.Fatalf("App Paths candidate wrong: %v", cands)
+	}
+
+	uninstall := "HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WeChat\r\n" +
+		"    DisplayName    REG_SZ    微信\r\n" +
+		"    DisplayIcon    REG_SZ    D:\\WeChatApps\\Weixin\\Weixin.exe,0\r\n" +
+		"    InstallLocation    REG_SZ    D:\\WeChatApps\\Weixin\r\n" +
+		"    UninstallString    REG_SZ    \"D:\\WeChatApps\\Weixin\\Uninstall.exe\"\r\n"
+	cands = registryCandidates(uninstall)
+	if len(cands) == 0 || cands[0] != `D:\WeChatApps\Weixin\Weixin.exe` {
+		t.Fatalf("DisplayIcon candidate wrong (icon index must be stripped): %v", cands)
+	}
+
+	// REG_EXPAND_SZ values are environment-expanded.
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	expand := "    InstallPath    REG_EXPAND_SZ    %ProgramFiles%\\Tencent\\WeChat\r\n"
+	cands = registryCandidates(expand)
+	found := false
+	for _, c := range cands {
+		if c == `C:\Program Files\Tencent\WeChat\WeChat.exe` {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expanded InstallPath candidate missing: %v", cands)
+	}
+	// Non-path values never become candidates.
+	if cands := registryCandidates("    Version    REG_SZ    4.1.2\r\n"); len(cands) != 0 {
+		t.Fatalf("non-path registry value became candidate: %v", cands)
+	}
+}
+
+func TestExpandWindowsCandidate(t *testing.T) {
+	if got := expandWindowsCandidate(`D:\Apps\Weixin\Weixin.exe`); len(got) != 1 || got[0] != `D:\Apps\Weixin\Weixin.exe` {
+		t.Fatalf("exe itself: %v", got)
+	}
+	got := expandWindowsCandidate(`"D:\Apps\Weixin\Uninstall.exe" /S`)
+	if len(got) == 0 || got[0] != `D:\Apps\Weixin\Weixin.exe` {
+		t.Fatalf("uninstaller dir: %v", got)
+	}
+	got = expandWindowsCandidate(`D:\Apps\Tencent`)
+	joined := strings.Join(got, ";")
+	if !strings.Contains(joined, `D:\Apps\Tencent\Weixin\Weixin.exe`) ||
+		!strings.Contains(joined, `D:\Apps\Tencent\WeChat\WeChat.exe`) {
+		t.Fatalf("Tencent parent dir variants missing: %v", got)
+	}
+	if got := expandWindowsCandidate("not a path"); got != nil {
+		t.Fatalf("junk must yield nil: %v", got)
+	}
+}
+
+func TestDetectWeChatCustomInstallRunning(t *testing.T) {
+	// The real-machine case: WeChat running from D:, nothing under
+	// ProgramFiles. The process path alone must prove found+running,
+	// without registry/tasklist probing.
+	calls := fakeDetectWindows(t, func(name string, args []string) ([]byte, error) {
+		if name == "powershell" {
+			return []byte("Weixin|D:\\Apps\\Tencent\\Weixin\\Weixin.exe\r\n"), nil
+		}
+		return nil, errors.New("must not be called: " + name)
+	}, func(string) bool { return false })
+	found, path, running := detectWeChat()
+	if !found || !running || path != `D:\Apps\Tencent\Weixin\Weixin.exe` {
+		t.Fatalf("custom running install: found=%v path=%q running=%v", found, path, running)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("process path hit must short-circuit probing: %v", *calls)
+	}
+}
+
+func TestDetectWeChatRunningPathHiddenRegistryFinds(t *testing.T) {
+	custom := `D:\Apps\Tencent\Weixin\Weixin.exe`
+	fakeDetectWindows(t, func(name string, args []string) ([]byte, error) {
+		switch name {
+		case "powershell":
+			return []byte("Weixin|\r\n"), nil // running, path hidden
+		case "reg":
+			if strings.Contains(args[1], `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Weixin.exe`) {
+				return []byte("    (Default)    REG_SZ    " + custom + "\r\n"), nil
+			}
+		}
+		return nil, errors.New("not present")
+	}, func(p string) bool { return p == custom })
+	found, path, running := detectWeChat()
+	if !found || !running || path != custom {
+		t.Fatalf("registry fallback: found=%v path=%q running=%v", found, path, running)
+	}
+}
+
+func TestDetectWeChatRunningIndependentOfFound(t *testing.T) {
+	// Running (tasklist) but install nowhere findable: running must
+	// still be true even though found is false.
+	fakeDetectWindows(t, func(name string, args []string) ([]byte, error) {
+		switch name {
+		case "powershell":
+			return nil, errors.New("powershell blocked")
+		case "tasklist":
+			return []byte("Weixin.exe                   1234 Console\r\n"), nil
+		}
+		return nil, errors.New("not present")
+	}, func(string) bool { return false })
+	found, path, running := detectWeChat()
+	if found || path != "" || !running {
+		t.Fatalf("running must be independent of found: found=%v path=%q running=%v", found, path, running)
+	}
+}
+
+func TestDetectWeChatRegistryWOWUninstallNotRunning(t *testing.T) {
+	custom := `D:\WeChatApps\Weixin\Weixin.exe`
+	calls := fakeDetectWindows(t, func(name string, args []string) ([]byte, error) {
+		switch name {
+		case "powershell", "tasklist":
+			return []byte(""), nil
+		case "reg":
+			if strings.Contains(args[1], `WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\WeChat`) {
+				return []byte("    InstallLocation    REG_SZ    D:\\WeChatApps\\Weixin\r\n"), nil
+			}
+		}
+		return nil, errors.New("not present")
+	}, func(p string) bool { return p == custom })
+	found, path, running := detectWeChat()
+	if !found || running || path != custom {
+		t.Fatalf("WOW6432Node uninstall fallback: found=%v path=%q running=%v", found, path, running)
+	}
+	queriedWOW := false
+	for _, c := range *calls {
+		if len(c) > 2 && strings.Contains(c[2], "WOW6432Node") {
+			queriedWOW = true
+		}
+	}
+	if !queriedWOW {
+		t.Fatalf("WOW6432Node keys must be queried: %v", *calls)
+	}
+}
+
+func TestWechatRegistryKeysCoverHives(t *testing.T) {
+	joined := strings.Join(wechatRegistryKeys(), "\n")
+	for _, want := range []string{
+		`HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Weixin.exe`,
+		`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WeChat.exe`,
+		`HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\Weixin.exe`,
+		`HKCU\SOFTWARE\Tencent\Weixin`,
+		`HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\WeChat`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("registry keys missing %q", want)
+		}
+	}
+}

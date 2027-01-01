@@ -137,6 +137,205 @@ QToolTip {
     border-radius: 8px;
     padding: 6px 8px;
 }
+/* 弹窗（真机白底白字修复）：本样式表设在 MainWindow 上，靠父子级联进
+   以 this 为 parent 的 QMessageBox/QFileDialog，QLabel/PushButton 的
+   浅色字会进去，但上面的背景只覆盖 QMainWindow/QWidget#central，
+   弹窗底色仍是默认白，于是白字看不见。所有 QDialog 子类弹窗一律
+   深蓝底 + 浅字；弹窗内控件逐个给深底，避免默认白底控件配浅字。
+   QFileDialog 在 Windows/macOS 走原生对话框时不吃 QSS、用系统配色，
+   本身可读；非原生（Qt 渲染）时走下面这套深蓝。 */
+QDialog, QMessageBox, QFileDialog, QInputDialog, QProgressDialog,
+QColorDialog, QFontDialog, QErrorMessage {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #071633, stop:0.55 #0a2450, stop:1 #0d3a6e);
+    color: #eaf4ff;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-size: 13px;
+}
+QDialog QLabel, QMessageBox QLabel, QFileDialog QLabel {
+    color: #eaf4ff;
+    background: transparent;
+}
+/* QMessageBox 的详细文本区是 QTextEdit，默认白底，须单独压深。 */
+QDialog QTextEdit, QMessageBox QTextEdit {
+    background: rgba(4, 16, 40, 0.72);
+    border: 1px solid rgba(140, 200, 255, 0.30);
+    border-radius: 8px;
+    color: #eaf4ff;
+    selection-background-color: rgba(64, 170, 255, 0.55);
+    selection-color: #ffffff;
+    padding: 6px;
+}
+/* 弹窗按钮底色比主窗更实，保证白字对比度，不靠半透明叠白底。 */
+QDialog QPushButton, QMessageBox QPushButton,
+QDialogButtonBox QPushButton {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(45, 120, 215, 0.92), stop:1 rgba(20, 75, 165, 0.95));
+    border: 1px solid rgba(150, 220, 255, 0.75);
+    border-radius: 10px;
+    padding: 7px 16px;
+    min-width: 84px;
+    color: #ffffff;
+    font-weight: bold;
+}
+QDialog QPushButton:hover, QMessageBox QPushButton:hover,
+QDialogButtonBox QPushButton:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(60, 140, 230, 0.95), stop:1 rgba(30, 95, 190, 0.95));
+}
+QDialog QPushButton:pressed, QMessageBox QPushButton:pressed,
+QDialogButtonBox QPushButton:pressed { background: rgba(20, 70, 155, 0.95); }
+QDialog QPushButton:default, QMessageBox QPushButton:default,
+QDialogButtonBox QPushButton:default { border: 2px solid #8fd8ff; }
+QDialog QPushButton:disabled, QMessageBox QPushButton:disabled,
+QDialogButtonBox QPushButton:disabled {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(160, 190, 220, 0.35);
+    color: rgba(220, 235, 250, 0.50);
+}
+/* 文件框内部：侧栏/文件列表/表头默认白底，浅字会白底白字。 */
+QDialog QAbstractItemView, QFileDialog QAbstractItemView,
+QFileDialog QListView, QFileDialog QTreeView {
+    background: rgba(6, 22, 52, 0.85);
+    alternate-background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(140, 200, 255, 0.30);
+    color: #eaf4ff;
+    selection-background-color: rgba(64, 170, 255, 0.50);
+    selection-color: #ffffff;
+}
+QDialog QAbstractItemView::item:selected,
+QFileDialog QAbstractItemView::item:selected {
+    background: rgba(64, 170, 255, 0.50);
+    color: #ffffff;
+}
+QDialog QAbstractItemView::item:hover,
+QFileDialog QAbstractItemView::item:hover {
+    background: rgba(64, 170, 255, 0.25);
+    color: #ffffff;
+}
+QDialog QHeaderView::section, QFileDialog QHeaderView::section {
+    background: rgba(20, 70, 140, 0.85);
+    color: #bfe3ff;
+}
+/* 文件框工具栏按钮（后退/新建文件夹/视图切换等 QToolButton）。 */
+QDialog QToolButton, QFileDialog QToolButton {
+    background: rgba(40, 110, 220, 0.35);
+    border: 1px solid rgba(150, 220, 255, 0.45);
+    border-radius: 8px;
+    padding: 4px 8px;
+    color: #ffffff;
+}
+QDialog QToolButton:hover, QFileDialog QToolButton:hover {
+    background: rgba(70, 150, 235, 0.55);
+}
+QDialog QToolButton:pressed, QDialog QToolButton:checked,
+QFileDialog QToolButton:pressed, QFileDialog QToolButton:checked {
+    background: rgba(25, 85, 180, 0.80);
+}
+QDialog QToolButton:disabled, QFileDialog QToolButton:disabled {
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(220, 235, 250, 0.45);
+}
+/* 弹窗内输入控件：全局规则已给深底，这里再压实一档并补选中/占位色。 */
+QLineEdit { selection-color: #ffffff;
+    placeholder-text-color: rgba(190, 220, 250, 0.55); }
+QDialog QLineEdit, QFileDialog QLineEdit, QInputDialog QLineEdit {
+    background: rgba(4, 16, 40, 0.78);
+    border: 1px solid rgba(140, 200, 255, 0.45);
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: #eaf4ff;
+    selection-background-color: rgba(64, 170, 255, 0.55);
+    selection-color: #ffffff;
+}
+QDialog QComboBox, QFileDialog QComboBox {
+    background: rgba(4, 16, 40, 0.78);
+    border: 1px solid rgba(140, 200, 255, 0.45);
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: #eaf4ff;
+    selection-background-color: rgba(64, 170, 255, 0.55);
+    selection-color: #ffffff;
+}
+/* 下拉列表是独立弹出窗：底/字/选中/悬停都要齐，缺一就可能白底浅字。 */
+QComboBox QAbstractItemView::item {
+    min-height: 24px;
+    padding: 2px 8px;
+    color: #eaf4ff;
+}
+QComboBox QAbstractItemView::item:selected {
+    background: rgba(64, 170, 255, 0.50);
+    color: #ffffff;
+}
+QComboBox QAbstractItemView::item:hover {
+    background: rgba(64, 170, 255, 0.25);
+    color: #ffffff;
+}
+QDialog QCheckBox, QDialog QRadioButton {
+    color: #eaf4ff;
+    spacing: 6px;
+    background: transparent;
+}
+QDialog QRadioButton::indicator {
+    width: 16px; height: 16px;
+    border: 1px solid rgba(150, 220, 255, 0.65);
+    border-radius: 9px;
+    background: rgba(6, 22, 52, 0.60);
+}
+QDialog QRadioButton::indicator:checked { background: #2fa8ff; }
+QDialog QSpinBox, QDialog QDoubleSpinBox {
+    background: rgba(4, 16, 40, 0.78);
+    border: 1px solid rgba(140, 200, 255, 0.45);
+    border-radius: 8px;
+    padding: 4px 8px;
+    color: #eaf4ff;
+    selection-background-color: rgba(64, 170, 255, 0.55);
+    selection-color: #ffffff;
+}
+QDialog QTabWidget::pane {
+    background: rgba(6, 22, 52, 0.55);
+    border: 1px solid rgba(140, 200, 255, 0.30);
+    border-radius: 8px;
+}
+QDialog QTabBar::tab {
+    background: rgba(20, 70, 140, 0.55);
+    color: #bfe3ff;
+    border: 1px solid rgba(140, 200, 255, 0.30);
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 6px 14px;
+}
+QDialog QTabBar::tab:selected {
+    background: rgba(40, 110, 220, 0.75);
+    color: #ffffff;
+}
+QDialog QScrollArea { background: transparent; border: none; }
+QProgressBar {
+    background: rgba(4, 16, 40, 0.72);
+    border: 1px solid rgba(140, 200, 255, 0.40);
+    border-radius: 8px;
+    color: #ffffff;
+    text-align: center;
+    min-height: 18px;
+}
+QProgressBar::chunk { background: #2fa8ff; border-radius: 7px; }
+/* 右键菜单同样是弹出窗，默认白底会配上继承的浅字。 */
+QMenu {
+    background: #0b2a57;
+    color: #eaf4ff;
+    border: 1px solid rgba(150, 220, 255, 0.55);
+    border-radius: 10px;
+    padding: 6px;
+}
+QMenu::item { padding: 6px 24px 6px 12px; border-radius: 6px; }
+QMenu::item:selected { background: rgba(64, 170, 255, 0.50); color: #ffffff; }
+QMenu::item:disabled { color: rgba(220, 235, 250, 0.45); }
+QMenu::separator {
+    height: 1px;
+    background: rgba(140, 200, 255, 0.30);
+    margin: 5px 8px;
+}
 )QSS");
     return sheet;
 }

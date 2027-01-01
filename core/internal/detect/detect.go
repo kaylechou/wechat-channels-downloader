@@ -68,16 +68,9 @@ type Report struct {
 
 func Run(caDir string, ff *ffmpeg.Tool) Report {
 	r := Report{OS: runtime.GOOS, Arch: runtime.GOARCH, CheckedAt: time.Now(), RenderPath: "unknown"}
-	for _, p := range wechatCandidates() {
-		if _, err := os.Stat(p); err == nil {
-			r.WeChatFound = true
-			r.WeChatPath = p
-			break
-		}
-	}
+	r.WeChatFound, r.WeChatPath, r.WeChatRunning = detectWeChat()
 	if r.WeChatFound {
 		r.WeChatVersion = wechatVersion(r.WeChatPath)
-		r.WeChatRunning = wechatRunning()
 	}
 	r.EngineConfig = repair.FindEngineConfig()
 	if r.EngineConfig != "" {
@@ -304,7 +297,7 @@ func TrustPresent() (present, known bool, detail string) {
 func wechatVersion(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
 		// /Applications/WeChat.app/Contents/Info.plist
 		b, err := os.ReadFile(filepath.Join(path, "Contents", "Info.plist"))
@@ -315,8 +308,8 @@ func wechatVersion(path string) string {
 	case "windows":
 		// FileVersion via PowerShell; path passed as argument, not interpolated
 		// into the script, to avoid quoting/injection issues.
-		out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive",
-			"-Command", "(Get-Item -LiteralPath $args[0]).VersionInfo.FileVersion", path).Output()
+		out, err := runCmd(ctx, "powershell", "-NoProfile", "-NonInteractive",
+			"-Command", "(Get-Item -LiteralPath $args[0]).VersionInfo.FileVersion", path)
 		if err != nil {
 			return ""
 		}
@@ -341,39 +334,353 @@ func plistString(plist, key string) string {
 	return strings.TrimSpace(rest[open+len("<string>") : close])
 }
 
-func wechatRunning() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// fileExists is a var so tests can fake the filesystem for Windows paths
+// on any host. Canned existence proves orchestration/parsing only, never
+// real Windows behaviour.
+var fileExists = func(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// detectWeChat reports whether WeChat is installed, where, and whether it
+// is running. Running is probed independently of found: a running client
+// whose install dir is not in a well-known place (e.g. installed on D:)
+// must still report wechat_running=true, and its process path then also
+// proves the install location. Lookup order on Windows: running process
+// path (authoritative, covers custom install dirs), registry (App Paths /
+// Tencent / Uninstall, HKCU+HKLM incl. WOW6432Node), well-known dirs.
+func detectWeChat() (found bool, path string, running bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	switch runtime.GOOS {
+	switch goos {
 	case "windows":
-		out, err := exec.CommandContext(ctx, "tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/NH").Output()
-		if err == nil && strings.Contains(string(out), "Weixin.exe") {
+		paths, runningNow := wechatProcessPaths(ctx)
+		running = runningNow
+		for _, p := range paths {
+			if isWeChatExePath(p) {
+				// The running process's own path is authoritative;
+				// trust it even if Stat is denied for that path.
+				return true, p, running
+			}
+		}
+		if !running {
+			// PowerShell may be unavailable/blocked, or the process
+			// path hidden; tasklist still proves "running".
+			running = wechatRunningTasklist(ctx)
+		}
+		if p := wechatFromRegistry(ctx); p != "" {
+			return true, p, running
+		}
+	case "darwin":
+		running = wechatRunningDarwin(ctx)
+	}
+	for _, p := range wechatCandidates() {
+		if fileExists(p) {
+			return true, p, running
+		}
+	}
+	return false, "", running
+}
+
+// wechatProcessPaths asks PowerShell for the Weixin/WeChat processes as
+// "Name|Path" lines. The name is included so a process whose Path is
+// hidden (access denied) still proves running=true.
+func wechatProcessPaths(ctx context.Context) (paths []string, running bool) {
+	out, err := runCmd(ctx, "powershell", "-NoProfile", "-NonInteractive",
+		"-Command", "Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName + '|' + $_.Path }")
+	if err != nil {
+		return nil, false
+	}
+	return parseProcessPaths(string(out))
+}
+
+// parseProcessPaths parses "Name|Path" lines from wechatProcessPaths.
+func parseProcessPaths(out string) (paths []string, running bool) {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		name, p, ok := strings.Cut(strings.TrimSpace(line), "|")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if !strings.EqualFold(name, "Weixin") && !strings.EqualFold(name, "WeChat") {
+			continue
+		}
+		running = true
+		p = strings.Trim(strings.TrimSpace(p), `"`)
+		if p != "" && !seen[strings.ToLower(p)] {
+			seen[strings.ToLower(p)] = true
+			paths = append(paths, p)
+		}
+	}
+	return paths, running
+}
+
+func wechatRunningTasklist(ctx context.Context) bool {
+	for _, exe := range []string{"Weixin.exe", "WeChat.exe"} {
+		out, err := runCmd(ctx, "tasklist", "/FI", "IMAGENAME eq "+exe, "/NH")
+		if err == nil && strings.Contains(string(out), exe) {
 			return true
 		}
-		out, err = exec.CommandContext(ctx, "tasklist", "/FI", "IMAGENAME eq WeChat.exe", "/NH").Output()
-		return err == nil && strings.Contains(string(out), "WeChat.exe")
-	case "darwin":
-		return exec.CommandContext(ctx, "pgrep", "-x", "WeChat").Run() == nil
-	default:
-		return false
 	}
+	return false
+}
+
+func wechatRunningDarwin(ctx context.Context) bool {
+	_, err := runCmd(ctx, "pgrep", "-x", "WeChat")
+	return err == nil
+}
+
+// wechatRegistryKeys lists the registry keys that can reveal a custom
+// (non-ProgramFiles) install dir, most authoritative first: App Paths
+// (per-user, machine, 32-bit view), Tencent's own keys, then the
+// Uninstall entries. Queries stop at the first key yielding an existing
+// executable, so the full list only runs when WeChat is truly absent.
+func wechatRegistryKeys() []string {
+	var keys []string
+	for _, exe := range []string{"Weixin.exe", "WeChat.exe"} {
+		for _, hive := range []string{`HKCU\SOFTWARE`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`} {
+			keys = append(keys, hive+`\Microsoft\Windows\CurrentVersion\App Paths\`+exe)
+		}
+	}
+	keys = append(keys,
+		`HKCU\SOFTWARE\Tencent\Weixin`,
+		`HKCU\SOFTWARE\Tencent\WeChat`,
+		`HKLM\SOFTWARE\Tencent\Weixin`,
+		`HKLM\SOFTWARE\WOW6432Node\Tencent\Weixin`,
+		`HKLM\SOFTWARE\WOW6432Node\Tencent\WeChat`,
+	)
+	for _, name := range []string{"Weixin", "WeChat", "微信"} {
+		for _, hive := range []string{`HKCU\SOFTWARE`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`} {
+			keys = append(keys, hive+`\Microsoft\Windows\CurrentVersion\Uninstall\`+name)
+		}
+	}
+	return keys
+}
+
+// wechatFromRegistry returns the first registry-derived candidate path
+// that exists on disk, or "". Stale entries (deleted custom installs)
+// are skipped by the existence check.
+func wechatFromRegistry(ctx context.Context) string {
+	for _, key := range wechatRegistryKeys() {
+		out, err := runCmd(ctx, "reg", "query", key)
+		if err != nil {
+			continue
+		}
+		for _, cand := range registryCandidates(string(out)) {
+			if fileExists(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+type regValue struct {
+	Name  string
+	Type  string
+	Value string
+}
+
+var regValueTypes = map[string]bool{
+	"REG_SZ": true, "REG_EXPAND_SZ": true, "REG_MULTI_SZ": true,
+	"REG_DWORD": true, "REG_QWORD": true, "REG_BINARY": true, "REG_NONE": true,
+}
+
+// parseRegValues parses `reg query <key>` output lines of the form
+// "    <name>    REG_SZ    <value with possible spaces>".
+func parseRegValues(out string) []regValue {
+	var vals []regValue
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "HKEY_") {
+			continue
+		}
+		// The type token is the first REG_* word; the name precedes it
+		// and the value (which may contain spaces) follows it.
+		for i := 0; i+4 < len(trimmed); i++ {
+			if trimmed[i:i+4] != "REG_" || (i > 0 && trimmed[i-1] != ' ' && trimmed[i-1] != '\t') {
+				continue
+			}
+			rest := trimmed[i:]
+			typ := rest
+			if j := strings.IndexAny(rest, " \t"); j >= 0 {
+				typ = rest[:j]
+			}
+			if !regValueTypes[typ] {
+				continue
+			}
+			vals = append(vals, regValue{
+				Name:  strings.TrimSpace(trimmed[:i]),
+				Type:  typ,
+				Value: strings.TrimSpace(rest[len(typ):]),
+			})
+			break
+		}
+	}
+	return vals
+}
+
+// registryCandidates turns one `reg query` output into candidate WeChat
+// executable paths, most specific value first. Only path-like values of
+// known install-location value names are considered.
+func registryCandidates(out string) []string {
+	byName := map[string]string{}
+	for _, v := range parseRegValues(out) {
+		if _, dup := byName[v.Name]; !dup {
+			byName[v.Name] = v.Value
+		}
+	}
+	var cands []string
+	seen := map[string]bool{}
+	for _, name := range []string{"(Default)", "DisplayIcon", "InstallPath", "InstallLocation", "UninstallString", "Path"} {
+		raw, ok := byName[name]
+		if !ok {
+			continue
+		}
+		for _, cand := range expandWindowsCandidate(raw) {
+			if !seen[strings.ToLower(cand)] {
+				seen[strings.ToLower(cand)] = true
+				cands = append(cands, cand)
+			}
+		}
+	}
+	return cands
+}
+
+// expandWindowsCandidate expands one registry path value (executable,
+// uninstaller, or install directory) into candidate WeChat executable
+// paths using Windows separators regardless of the host OS, so parsing
+// is testable anywhere. Non-path values yield nil.
+func expandWindowsCandidate(raw string) []string {
+	p := cleanWindowsPathValue(expandWindowsEnv(strings.TrimSpace(raw), os.Getenv))
+	if !looksLikeWindowsPath(p) {
+		return nil
+	}
+	if isWeChatExePath(p) {
+		return []string{p}
+	}
+	if strings.HasSuffix(strings.ToLower(p), ".exe") {
+		// e.g. UninstallString pointing at the uninstaller next to the
+		// client executable.
+		dir := windowsDir(p)
+		return []string{windowsJoin(dir, "Weixin.exe"), windowsJoin(dir, "WeChat.exe")}
+	}
+	// Directory-ish: the install dir itself, a Tencent parent, or a
+	// drive/program-files parent of Tencent\<client>.
+	return []string{
+		windowsJoin(p, "Weixin.exe"),
+		windowsJoin(p, "WeChat.exe"),
+		windowsJoin(p, "Weixin", "Weixin.exe"),
+		windowsJoin(p, "WeChat", "WeChat.exe"),
+		windowsJoin(p, "Tencent", "Weixin", "Weixin.exe"),
+		windowsJoin(p, "Tencent", "WeChat", "WeChat.exe"),
+	}
+}
+
+// cleanWindowsPathValue strips quoting, trailing arguments, and the
+// ",<icon index>" suffix of DisplayIcon values.
+func cleanWindowsPathValue(p string) string {
+	if strings.HasPrefix(p, `"`) {
+		if end := strings.Index(p[1:], `"`); end >= 0 {
+			return p[1 : 1+end]
+		}
+		return strings.Trim(p, `"`)
+	}
+	// Anything after the .exe boundary is an icon index (",0") or
+	// arguments; the executable path ends there. This also covers
+	// unquoted paths containing spaces.
+	if i := strings.Index(strings.ToLower(p), ".exe"); i >= 0 {
+		return p[:i+4]
+	}
+	return p
+}
+
+// expandWindowsEnv expands %NAME% references (REG_EXPAND_SZ values).
+// Unknown names are left literal so the path check can reject them.
+func expandWindowsEnv(s string, getenv func(string) string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "%")
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		j := strings.Index(s[i+1:], "%")
+		if j < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		name := s[i+1 : i+1+j]
+		b.WriteString(s[:i])
+		if v := getenv(name); v != "" && name != "" {
+			b.WriteString(v)
+		} else {
+			b.WriteString("%" + name + "%")
+		}
+		s = s[i+1+j+1:]
+	}
+}
+
+func looksLikeWindowsPath(p string) bool {
+	if strings.HasPrefix(p, `\\`) {
+		return len(p) > 2
+	}
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		(p[0] >= 'A' && p[0] <= 'Z' || p[0] >= 'a' && p[0] <= 'z')
+}
+
+func isWeChatExePath(p string) bool {
+	base := strings.ToLower(windowsBase(p))
+	return base == "weixin.exe" || base == "wechat.exe"
+}
+
+func windowsBase(p string) string {
+	if i := strings.LastIndexAny(p, `\/`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+func windowsDir(p string) string {
+	if i := strings.LastIndexAny(p, `\/`); i > 0 {
+		return p[:i]
+	}
+	return p
+}
+
+func windowsJoin(dir string, elems ...string) string {
+	out := strings.TrimRight(dir, `\/`)
+	for _, e := range elems {
+		out += `\` + e
+	}
+	return out
 }
 
 func wechatCandidates() []string {
 	var out []string
-	if pf := os.Getenv("ProgramFiles"); pf != "" {
-		out = append(out, filepath.Join(pf, "Tencent", "Weixin", "Weixin.exe"),
-			filepath.Join(pf, "Tencent", "WeChat", "WeChat.exe"))
+	if goos != "darwin" {
+		for _, env := range []string{"ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"} {
+			if pf := os.Getenv(env); pf != "" {
+				out = append(out,
+					filepath.Join(pf, "Tencent", "Weixin", "Weixin.exe"),
+					filepath.Join(pf, "Tencent", "WeChat", "WeChat.exe"))
+			}
+		}
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			out = append(out,
+				filepath.Join(la, "Tencent", "Weixin", "Weixin.exe"),
+				filepath.Join(la, "Tencent", "WeChat", "WeChat.exe"))
+		}
 	}
-	if pf := os.Getenv("ProgramFiles(x86)"); pf != "" {
-		out = append(out, filepath.Join(pf, "Tencent", "WeChat", "WeChat.exe"))
-	}
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		out = append(out,
-			"/Applications/WeChat.app",
-			filepath.Join(home, "Applications", "WeChat.app"),
-		)
+	if goos != "windows" {
+		out = append(out, "/Applications/WeChat.app", "/Applications/Weixin.app")
+		if home, _ := os.UserHomeDir(); home != "" {
+			out = append(out,
+				filepath.Join(home, "Applications", "WeChat.app"),
+				filepath.Join(home, "Applications", "Weixin.app"),
+			)
+		}
 	}
 	return out
 }

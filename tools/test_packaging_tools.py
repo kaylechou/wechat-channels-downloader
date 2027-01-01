@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -194,6 +195,69 @@ def main():
     ps1 = open(os.path.join(ROOT, "packaging", "windows",
                             "build-windows.ps1"), encoding="ascii").read()
     assert "/INPUTCHARSET UTF8" in ps1, "makensis must get /INPUTCHARSET UTF8"
+
+    # Dialog white-on-white regression (user device): the glass QSS is
+    # set on MainWindow and cascades into parented QMessageBox/
+    # QFileDialog, so light QLabel/PushButton text reaches dialogs
+    # whose background was the default white. Every dialog class must
+    # carry an explicit dark background + light text, and the inner
+    # controls that default to white (detailed-text QTextEdit, file
+    # views, combo popup, line edits, buttons) must be covered too.
+    glass = open(os.path.join(ROOT, "app", "src", "ui", "GlassStyle.cpp"),
+                 encoding="utf-8").read()
+    m = re.search(r'R"QSS\((.*)\)QSS"', glass, re.S)
+    assert m, "glassStyleSheet raw QSS not found"
+    qss = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    rules = {}
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", qss):
+        for sel in selectors.split(","):
+            rules.setdefault(sel.strip(), []).append(body)
+
+    def decl(selector, prop):
+        for body in rules.get(selector, []):
+            hit = re.search(r"(?:^|;)\s*" + prop + r"\s*:\s*([^;]+);", body)
+            if hit:
+                return hit.group(1).strip()
+        return None
+
+    def luminance(value):
+        hexes = re.findall(r"#([0-9a-fA-F]{6})\b", value or "")
+        assert hexes, f"expected hex colour in {value!r}"
+        out = []
+        for h in hexes:
+            r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+            out.append((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255)
+        return out
+
+    for dialog in ("QDialog", "QMessageBox", "QFileDialog",
+                   "QInputDialog", "QProgressDialog"):
+        bg, fg = decl(dialog, "background"), decl(dialog, "color")
+        assert bg and fg, f"{dialog} must set background and color"
+        assert all(v < 0.40 for v in luminance(bg)), \
+            f"{dialog} background must stay dark, got {bg}"
+        assert all(v > 0.70 for v in luminance(fg)), \
+            f"{dialog} text must stay light, got {fg}"
+    # Inner controls: light text is only readable on a covered dark bg.
+    for selector in ("QMessageBox QLabel", "QDialog QLabel",
+                     "QMessageBox QTextEdit", "QDialog QTextEdit",
+                     "QMessageBox QPushButton", "QDialogButtonBox QPushButton",
+                     "QFileDialog QAbstractItemView",
+                     "QFileDialog QListView", "QFileDialog QTreeView",
+                     "QFileDialog QToolButton",
+                     "QDialog QLineEdit", "QFileDialog QLineEdit",
+                     "QDialog QComboBox",
+                     "QComboBox QAbstractItemView",
+                     "QComboBox QAbstractItemView::item:selected",
+                     "QMenu", "QMenu::item:selected"):
+        assert decl(selector, "background") or decl(selector, "color"), \
+            f"{selector} must be styled for dialogs"
+    for selector in ("QMessageBox QPushButton", "QDialogButtonBox QPushButton",
+                     "QComboBox QAbstractItemView", "QMenu"):
+        bg = decl(selector, "background")
+        assert bg, f"{selector} must set a background"
+        if "#" in bg:
+            assert all(v < 0.55 for v in luminance(bg)), \
+                f"{selector} background too light for white text: {bg}"
 
     print("packaging tools self-tests OK")
     return 0

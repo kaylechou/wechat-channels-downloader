@@ -525,3 +525,21 @@ func TestCertUninstallKeepsFilesOnTrustFailure(t *testing.T) {
 		t.Fatalf("uninstall with no CA: %d %+v", code, out)
 	}
 }
+
+func TestFFmpegManifestURLDefaultAndOverride(t *testing.T) {
+	// Unconfigured: this project's GitHub Release components manifest,
+	// never "not configured".
+	s := &Server{}
+	if got := s.ffmpegManifestURL(); got != ffmpeg.DefaultManifestURL {
+		t.Fatalf("default manifest URL=%q want %q", got, ffmpeg.DefaultManifestURL)
+	}
+	// WCD_FFMPEG_MANIFEST override (wired into the field by main) wins.
+	s.FFmpegManifestURL = "https://example.com/custom-manifest.json"
+	if got := s.ffmpegManifestURL(); got != "https://example.com/custom-manifest.json" {
+		t.Fatalf("override manifest URL=%q", got)
+	}
+	s.FFmpegManifestURL = "  "
+	if got := s.ffmpegManifestURL(); got != ffmpeg.DefaultManifestURL {
+		t.Fatalf("blank override must fall back to default: %q", got)
+	}
+}

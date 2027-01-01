@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"wcd/internal/safehttp"
+	"wcd/internal/update"
 )
 
 const maxBinaryBytes = 300 << 20
@@ -224,7 +225,73 @@ func updateClient() *http.Client {
 	})
 }
 
-// CheckUpdate fetches a JSON manifest {version,url,sha256} over https.
+// DefaultManifestURL is the FFmpeg update-check source used when
+// WCD_FFMPEG_MANIFEST is not set: the components manifest published with
+// this project's own GitHub Releases. The environment variable still
+// overrides it.
+const DefaultManifestURL = "https://github.com/kaylechou/wechat-channels-downloader/releases/latest/download/components-manifest.json"
+
+// updateManifestWire accepts both manifest shapes: the legacy flat
+// {version,url,sha256} and the components catalogue
+// {schema_version,generated_at,components:[{id:ffmpeg,version,assets[]}]}.
+type updateManifestWire struct {
+	UpdateInfo
+	update.Manifest
+}
+
+// parseUpdateManifest extracts the FFmpeg UpdateInfo from either manifest
+// shape. For a components manifest it selects the ffmpeg component's
+// asset for platform/arch and takes version from the component and
+// url/sha256 from that asset (first URL = authoritative source).
+//
+// This is a version check/display path only. A components manifest's
+// asset is an archive, and installing from it must go through the signed
+// manifest gate (update.ParseManifest + UpdateComponent); the returned
+// info must never be fed to ApplyUpdate to bypass that gate. Signature
+// verification therefore deliberately does not happen here — nothing is
+// downloaded or executed on the strength of this parse.
+func parseUpdateManifest(data []byte, platform, arch string) (*UpdateInfo, error) {
+	var wire updateManifestWire
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		return nil, fmt.Errorf("FFmpeg 更新清单解析失败: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("FFmpeg 更新清单解析失败: JSON 后有多余数据")
+	}
+	if len(wire.Components) > 0 {
+		if wire.Version != "" || wire.URL != "" || wire.SHA256 != "" {
+			return nil, fmt.Errorf("FFmpeg 更新清单格式混杂（同时有扁平字段与 components），拒绝")
+		}
+		comp := wire.Manifest.Find("ffmpeg")
+		if comp == nil {
+			return nil, fmt.Errorf("组件清单中没有 ffmpeg，无法检查 FFmpeg 更新")
+		}
+		asset := comp.AssetFor(platform, arch)
+		if asset == nil {
+			return nil, fmt.Errorf("组件清单 FFmpeg 版本 %s 没有 %s/%s 资产，无法确认本机 FFmpeg 更新", comp.Version, platform, arch)
+		}
+		if len(asset.URLs) == 0 {
+			return nil, fmt.Errorf("组件清单 FFmpeg %s/%s 资产没有下载地址", platform, arch)
+		}
+		info := &UpdateInfo{Version: comp.Version, URL: asset.URLs[0], SHA256: asset.SHA256}
+		if err := info.validate(); err != nil {
+			return nil, err
+		}
+		return info, nil
+	}
+	info := wire.UpdateInfo
+	if err := info.validate(); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// CheckUpdate fetches an FFmpeg update manifest over https and returns
+// the available version. Both the legacy flat {version,url,sha256}
+// shape and this project's components-manifest.json shape are accepted
+// (see parseUpdateManifest for the display-only trust boundary).
 func CheckUpdate(ctx context.Context, manifestURL string) (*UpdateInfo, error) {
 	if err := validateHTTPS(manifestURL); err != nil {
 		return nil, err
@@ -243,16 +310,14 @@ func CheckUpdate(ctx context.Context, manifestURL string) (*UpdateInfo, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("FFmpeg 更新清单 HTTP %d", resp.StatusCode)
 	}
-	var info UpdateInfo
-	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&info); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil {
 		return nil, err
 	}
-	if err := info.validate(); err != nil {
-		return nil, err
+	if len(body) > 1<<20 {
+		return nil, fmt.Errorf("FFmpeg 更新清单过大")
 	}
-	return &info, nil
+	return parseUpdateManifest(body, runtime.GOOS, runtime.GOARCH)
 }
 
 // ApplyUpdate downloads the new binary, verifies sha256, smoke-tests it,

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"wcd/internal/cert"
+	"wcd/internal/ffmpeg"
 )
 
 func TestValidateTokenMinLength(t *testing.T) {
@@ -173,5 +174,16 @@ func TestRestoreProxyDirsIdempotentAndFailClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "runtime-state.json")); err != nil {
 		t.Fatal("corrupt state must be retained, not silently deleted")
+	}
+}
+
+func TestFFmpegManifestURLDefaultAndEnvOverride(t *testing.T) {
+	t.Setenv("WCD_FFMPEG_MANIFEST", "")
+	if got := ffmpegManifestURL(); got != ffmpeg.DefaultManifestURL {
+		t.Fatalf("unset env must default to release manifest: %q", got)
+	}
+	t.Setenv("WCD_FFMPEG_MANIFEST", "https://example.com/custom.json")
+	if got := ffmpegManifestURL(); got != "https://example.com/custom.json" {
+		t.Fatalf("env override must win: %q", got)
 	}
 }

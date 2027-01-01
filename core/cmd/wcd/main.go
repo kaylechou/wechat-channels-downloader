@@ -54,6 +54,16 @@ func dataDir() string {
 	return filepath.Join(home, ".wcd")
 }
 
+// ffmpegManifestURL is the FFmpeg update-check source: the
+// WCD_FFMPEG_MANIFEST environment override when set, else this project's
+// GitHub Release components manifest.
+func ffmpegManifestURL() string {
+	if u := os.Getenv("WCD_FFMPEG_MANIFEST"); u != "" {
+		return u
+	}
+	return ffmpeg.DefaultManifestURL
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags)
 	if len(os.Args) < 2 {
@@ -267,7 +277,7 @@ func cmdServe(args []string) {
 		DefaultSaveDir:    saveDir,
 		ProxyPort:         *proxyPort,
 		UpdateRepo:        os.Getenv("WCD_UPDATE_REPO"),
-		FFmpegManifestURL: os.Getenv("WCD_FFMPEG_MANIFEST"),
+		FFmpegManifestURL: ffmpegManifestURL(),
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {

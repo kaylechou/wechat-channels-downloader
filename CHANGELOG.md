@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2（2027-01-01 发布）
+- [ui] 所有弹窗空白修复（用户真机截图）：QSS 浅字级联进
+  QMessageBox/QFileDialog 但背景未覆盖、白底白字。GlassStyle
+  补 QDialog/QMessageBox/QFileDialog 等弹窗深蓝底+浅字及弹窗内
+  控件/按钮/菜单配色，test_packaging_tools.py 加亮度回归守卫。
+- [detect] 微信未检测到修复（诊断 wechat_found=false）：running
+  独立检测，另经运行进程路径与注册表 App Paths/Uninstall 找
+  自定义安装路径（不再只查 ProgramFiles）。
+- [update] FFmpeg 更新源默认配置：指向本项目 Release 的
+  components-manifest.json（env 可覆盖），CheckUpdate 兼容
+  components 清单格式；不再报「未配置更新清单源」。
+  真机复验待用户装 0.1.2。
+
 ## 0.1.0（2027-01-01 发布）
 - Windows 安装版 + 便携版正式发布（GitHub Release v0.1.0，用户决定
   先发、自行真机验证）；下载说明 txt 发 TG（只 push 一份）。
