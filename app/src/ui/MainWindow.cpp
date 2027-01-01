@@ -13,6 +13,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFileDialog>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -34,7 +35,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), m_api(new LocalApiClient(this)),
       m_core(new CoreProcessManager(m_api, this)), m_state(new AppStateStore(this))
 {
-    setWindowTitle(QStringLiteral("微信视频号下载器 %1").arg(QCoreApplication::applicationVersion()));
+    setWindowTitle(QStringLiteral("微信视频号下载助手 %1").arg(QCoreApplication::applicationVersion()));
     resize(1120, 780);
     setMinimumSize(900, 620);
     setStyleSheet(glassStyleSheet());
@@ -44,7 +45,9 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 恢复上次设置（保存目录 / 仅音频 / 清晰度）。
     const AppSettings settings = SettingsStore::load();
-    m_saveDirEdit->setText(settings.saveDir);
+    m_videoDirEdit->setText(settings.videoDir);
+    m_audioDirEdit->setText(settings.audioDir);
+    m_imageDirEdit->setText(settings.imageDir);
     m_audioOnlyCheck->setChecked(settings.audioOnly);
     const int qualityIndex = m_qualityCombo->findData(settings.quality);
     if (qualityIndex >= 0)
@@ -56,7 +59,8 @@ MainWindow::MainWindow(QWidget *parent)
         return;
     }
 
-    connect(m_saveDirEdit, &QLineEdit::editingFinished, this, [this] { saveSettings(); });
+    for (QLineEdit *edit : {m_videoDirEdit, m_audioDirEdit, m_imageDirEdit})
+        connect(edit, &QLineEdit::editingFinished, this, [this] { saveSettings(); });
     connect(m_audioOnlyCheck, &QCheckBox::toggled, this, [this](bool) { saveSettings(); });
     connect(m_qualityCombo, &QComboBox::currentIndexChanged, this,
             [this](int) { saveSettings(); });
@@ -84,7 +88,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_core->attachExternal(envPort, envToken);
     } else {
         statusBar()->showMessage(QStringLiteral("正在启动本地核心…"));
-        m_core->launch(m_saveDirEdit->text());
+        m_core->launch(m_videoDirEdit->text());
     }
 }
 
@@ -282,7 +286,7 @@ void MainWindow::buildUi()
 
     connect(m_detectButton, &QPushButton::clicked, this, [this] {
         if (!m_core->isReady() && !m_core->isExternal() && !m_core->isRunning()) {
-            m_core->launch(m_saveDirEdit->text()); // 核心已退出时一键检测先重新拉起
+            m_core->launch(m_videoDirEdit->text()); // 核心已退出时一键检测先重新拉起
             return;
         }
         checkHealth(false);
@@ -329,33 +333,49 @@ void MainWindow::buildUi()
     splitter->setStretchFactor(1, 2);
     root->addWidget(splitter, 1);
 
-    // ---- 设置：保存目录 / 仅音频 / 清晰度 ----
-    auto *settingsBox = new QGroupBox(QStringLiteral("设置"), central);
-    settingsBox->setToolTip(QStringLiteral("❓ 下载相关的设置，改动会自动保存，下次打开仍生效。"));
-    auto *settingsRow = new QHBoxLayout(settingsBox);
-    settingsRow->setSpacing(10);
-
-    auto *saveDirLabel = new QLabel(QStringLiteral("保存目录"), settingsBox);
-    saveDirLabel->setToolTip(QStringLiteral("❓ 下载好的视频/音频存放的文件夹。"));
-    m_saveDirEdit = new QLineEdit(settingsBox);
-    m_saveDirEdit->setToolTip(QStringLiteral("❓ 下载好的视频/音频存放的文件夹，可直接输入路径或点「浏览…」选择。"));
-    m_saveDirEdit->setPlaceholderText(QStringLiteral("例如 D:/Videos 或 ~/Videos"));
-    auto *browseButton = makeButton(QStringLiteral("浏览…"),
-                                    QStringLiteral("❓ 打开文件夹选择框，挑一个保存目录。"));
-    connect(browseButton, &QPushButton::clicked, this, [this] {
-        const QString dir = QFileDialog::getExistingDirectory(
-            this, QStringLiteral("选择保存目录"), m_saveDirEdit->text());
-        if (!dir.isEmpty()) {
-            m_saveDirEdit->setText(dir);
-            saveSettings();
-            log(QStringLiteral("保存目录已设为 %1").arg(dir));
-        }
-    });
+    // ---- 设置：视频/音频/图片下载路径（各自独立）/ 仅音频 / 清晰度 ----
+    auto *settingsBox = new QGroupBox(QStringLiteral("下载路径设置"), central);
+    settingsBox->setToolTip(QStringLiteral("❓ 视频、音频、图片（封面）分别保存到哪个文件夹，可各自设置；改动自动保存，下次打开仍生效。"));
+    auto *settingsGrid = new QGridLayout(settingsBox);
+    settingsGrid->setSpacing(8);
+    auto addDirRow = [this, settingsBox, settingsGrid](int row, const QString &label,
+                                                       const QString &tip,
+                                                       const QString &placeholder) {
+        auto *lab = new QLabel(label, settingsBox);
+        lab->setToolTip(tip);
+        auto *edit = new QLineEdit(settingsBox);
+        edit->setToolTip(tip);
+        edit->setPlaceholderText(placeholder);
+        auto *browse = makeButton(QStringLiteral("浏览…"),
+                                  QStringLiteral("❓ 打开文件夹选择框，挑一个文件夹。"));
+        connect(browse, &QPushButton::clicked, this, [this, edit, label] {
+            const QString dir = QFileDialog::getExistingDirectory(
+                this, QStringLiteral("选择%1").arg(label), edit->text());
+            if (!dir.isEmpty()) {
+                edit->setText(dir);
+                saveSettings();
+                log(QStringLiteral("%1已设为 %2").arg(label, dir));
+            }
+        });
+        settingsGrid->addWidget(lab, row, 0);
+        settingsGrid->addWidget(edit, row, 1);
+        settingsGrid->addWidget(browse, row, 2);
+        return edit;
+    };
+    m_videoDirEdit = addDirRow(0, QStringLiteral("视频下载路径"),
+                               QStringLiteral("❓ 下载好的视频存放的文件夹，可直接输入路径或点「浏览…」选择。"),
+                               QStringLiteral("例如 D:/Videos/视频号"));
+    m_audioDirEdit = addDirRow(1, QStringLiteral("音频下载路径"),
+                               QStringLiteral("❓ 提取出的音频存放的文件夹，可直接输入路径或点「浏览…」选择。"),
+                               QStringLiteral("例如 D:/Music/视频号"));
+    m_imageDirEdit = addDirRow(2, QStringLiteral("图片下载路径"),
+                               QStringLiteral("❓ 封面图片存放的文件夹，可直接输入路径或点「浏览…」选择。"),
+                               QStringLiteral("例如 D:/Pictures/视频号"));
+    settingsGrid->setColumnStretch(1, 1);
 
     m_audioOnlyCheck = new QCheckBox(QStringLiteral("仅音频"), settingsBox);
     m_audioOnlyCheck->setToolTip(
         QStringLiteral("❓ 勾选后「下载选中」也只下音频；不勾选则下载完整视频。单独的「仅音频」按钮不受此项影响，永远只下音频。"));
-
     auto *qualityLabel = new QLabel(QStringLiteral("清晰度"), settingsBox);
     qualityLabel->setToolTip(QStringLiteral("❓ 优先下载的清晰度；源视频没有该档位时核心会自动选最接近的一档。"));
     m_qualityCombo = new QComboBox(settingsBox);
@@ -365,13 +385,13 @@ void MainWindow::buildUi()
     m_qualityCombo->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
     m_qualityCombo->addItem(QStringLiteral("480p"), QStringLiteral("480p"));
     m_qualityCombo->addItem(QStringLiteral("360p"), QStringLiteral("360p"));
-
-    settingsRow->addWidget(saveDirLabel);
-    settingsRow->addWidget(m_saveDirEdit, 1);
-    settingsRow->addWidget(browseButton);
-    settingsRow->addWidget(m_audioOnlyCheck);
-    settingsRow->addWidget(qualityLabel);
-    settingsRow->addWidget(m_qualityCombo);
+    auto *optionsRow = new QHBoxLayout();
+    optionsRow->addWidget(m_audioOnlyCheck);
+    optionsRow->addSpacing(16);
+    optionsRow->addWidget(qualityLabel);
+    optionsRow->addWidget(m_qualityCombo);
+    optionsRow->addStretch(1);
+    settingsGrid->addLayout(optionsRow, 3, 0, 1, 3);
     root->addWidget(settingsBox);
 
     // ---- 日志区 ----
@@ -425,7 +445,10 @@ void MainWindow::log(const QString &message)
 void MainWindow::saveSettings()
 {
     AppSettings settings;
-    settings.saveDir = m_saveDirEdit->text().trimmed();
+    settings.videoDir = m_videoDirEdit->text().trimmed();
+    settings.audioDir = m_audioDirEdit->text().trimmed();
+    settings.imageDir = m_imageDirEdit->text().trimmed();
+    settings.saveDir = settings.videoDir;
     settings.audioOnly = m_audioOnlyCheck->isChecked();
     settings.quality = m_qualityCombo->currentData().toString();
     SettingsStore::save(settings);

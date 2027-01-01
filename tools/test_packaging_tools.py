@@ -95,7 +95,7 @@ def main():
                     "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll",
                     "platforms/qwindows.dll", "ffmpeg/ffmpeg.exe",
                     "ffmpeg/ffprobe.exe", "ffmpeg/LICENSE",
-                    "rules/channels-rules.json", "components-provenance.json"]:
+                    "rules/channels-rules.json", "components-provenance.json", "icon.ico"]:
             path = os.path.join(win, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:

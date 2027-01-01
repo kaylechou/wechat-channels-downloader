@@ -96,7 +96,7 @@ def main():
                     platform, arch, urls_for(name), sha256_file(path),
                     os.path.getsize(path), "raw", {name: name}))
     components.append({
-        "id": "app", "name": "微信视频号下载器", "version": args.app_version,
+        "id": "app", "name": "微信视频号下载助手", "version": args.app_version,
         "default_policy": "notify", "assets": app_assets})
 
     # --- pinned third-party components ----------------------------------

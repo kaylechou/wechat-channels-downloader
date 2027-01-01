@@ -35,7 +35,7 @@ REQUIRED = {
         "Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll",
         "platforms/qwindows.dll",
         "ffmpeg/ffmpeg.exe", "ffmpeg/ffprobe.exe", "ffmpeg/LICENSE",
-        "rules/channels-rules.json", "components-provenance.json",
+        "rules/channels-rules.json", "components-provenance.json", "icon.ico",
     ],
     "darwin": [
         "WeChatChannelsDownloader", "wcd",

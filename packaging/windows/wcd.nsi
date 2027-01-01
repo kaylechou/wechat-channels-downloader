@@ -1,4 +1,4 @@
-; 微信视频号下载器 (WCD) NSIS installer — per-user, no admin.
+; 微信视频号下载助手 (WCD) NSIS installer — per-user, no admin.
 ;
 ; Canonical staging layout (produced by build-windows.ps1, checked by
 ; tools/verify_staging.py). File names must match exactly:
@@ -30,18 +30,24 @@ Unicode True
   !define OUTFILE "WCD-Setup-${VERSION}.exe"
 !endif
 
-Name "微信视频号下载器"
+Name "微信视频号下载助手"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\WCD"
+InstallDir "$LOCALAPPDATA\Programs\WeChatChannelsDownloader"
 InstallDirRegKey HKCU "Software\WCD" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "微信视频号下载器"
+VIAddVersionKey "ProductName" "微信视频号下载助手"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "JK SPACE"
 
 !define MUI_ABORTWARNING
+; Installer/uninstaller icon = app icon shipped in staging.
+!define MUI_ICON "${STAGE}\icon.ico"
+!define MUI_UNICON "${STAGE}\icon.ico"
+; Install-path page: default is per-user (no admin); user may browse
+; to any folder. InstallDirRegKey remembers the chosen path on upgrade.
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择「微信视频号下载助手」的安装文件夹。默认装到当前用户目录（不需要管理员权限）；点「浏览…」可改到其它路径（例如 D:\\Apps\\WeChatChannelsDownloader）。升级安装会记住上次选择的路径。"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\WeChatChannelsDownloader.exe"
@@ -55,7 +61,7 @@ Function .onInit
   nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq WeChatChannelsDownloader.exe" | find /I "WeChatChannelsDownloader.exe"'
   Pop $0
   ${If} $0 == 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "微信视频号下载器正在运行，请先退出再安装/升级。"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "微信视频号下载助手正在运行，请先退出再安装/升级。"
     Abort
   ${EndIf}
 FunctionEnd
@@ -66,14 +72,15 @@ Section "Install"
   ; verify_staging.py has already asserted the required files exist.
   File /r "${STAGE}\*.*"
 
-  CreateShortcut "$DESKTOP\微信视频号下载器.lnk" "$INSTDIR\WeChatChannelsDownloader.exe"
-  CreateDirectory "$SMPROGRAMS\微信视频号下载器"
-  CreateShortcut "$SMPROGRAMS\微信视频号下载器\微信视频号下载器.lnk" "$INSTDIR\WeChatChannelsDownloader.exe"
-  CreateShortcut "$SMPROGRAMS\微信视频号下载器\卸载.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$DESKTOP\微信视频号下载助手.lnk" "$INSTDIR\WeChatChannelsDownloader.exe" "" "$INSTDIR\icon.ico"
+  CreateDirectory "$SMPROGRAMS\微信视频号下载助手"
+  CreateShortcut "$SMPROGRAMS\微信视频号下载助手\微信视频号下载助手.lnk" "$INSTDIR\WeChatChannelsDownloader.exe" "" "$INSTDIR\icon.ico"
+  CreateShortcut "$SMPROGRAMS\微信视频号下载助手\卸载.lnk" "$INSTDIR\Uninstall.exe"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\WCD" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayName" "微信视频号下载器"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayName" "微信视频号下载助手"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "Publisher" "JK SPACE"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -112,8 +119,10 @@ Section "Uninstall"
   ${EndIf}
 
   ; 2) Shortcuts + registry (per-user only).
+  Delete "$DESKTOP\微信视频号下载助手.lnk"
   Delete "$DESKTOP\微信视频号下载器.lnk"
   RMDir /r "$SMPROGRAMS\微信视频号下载器"
+  RMDir /r "$SMPROGRAMS\微信视频号下载助手"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WCD"
   DeleteRegKey HKCU "Software\WCD"
 

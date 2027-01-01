@@ -72,6 +72,9 @@ Copy-Item (Join-Path $Root "rules\channels-rules.json") (Join-Path $Stage "rules
 # ffmpeg\LICENSE, fetched with the component).
 Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE"), `
     (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage -Force
+# App icon (installer/shortcut/uninstall DisplayIcon + portable folder).
+Copy-Item (Join-Path $Root "app\assets\icon.ico"), `
+    (Join-Path $Root "app\assets\icon-256.png") $Stage -Force
 
 # 5) Verify staging (required files, no private keys/backups, manifest).
 $verifyArgs = @("$Root\tools\verify_staging.py", "--platform", "windows", "--staging", $Stage)

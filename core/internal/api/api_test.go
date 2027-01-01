@@ -271,10 +271,20 @@ func TestDownloadQualityAndSaveDir(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// Per-kind dirs: video/audio/image each honoured and echoed.
+	vd := filepath.Join(t.TempDir(), "v")
+	ad := filepath.Join(t.TempDir(), "a")
+	id := filepath.Join(t.TempDir(), "i")
+	body = fmt.Sprintf(`{"capture_id":"cap1","mode":"video_audio","video_dir":%q,"audio_dir":%q,"image_dir":%q}`, vd, ad, id)
+	code, out = doReq(t, h, "POST", "/api/download", body)
+	if code != 200 || out["video_dir"] != vd || out["audio_dir"] != ad || out["image_dir"] != id {
+		t.Fatalf("per-kind dirs: %d %+v", code, out)
+	}
 	// Bad quality / bad save_dir / bad mode are 400s, not silent ignores.
 	for _, b := range []string{
 		`{"capture_id":"cap1","quality":"ultra-hd-9000"}`,
 		`{"capture_id":"cap1","save_dir":"relative/path"}`,
+		`{"capture_id":"cap1","audio_dir":"relative/path"}`,
 		`{"capture_id":"cap1","mode":"everything"}`,
 		`{"capture_id":"nope"}`,
 	} {

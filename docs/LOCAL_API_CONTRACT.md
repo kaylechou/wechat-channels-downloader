@@ -74,7 +74,7 @@
 | GET | `/api/detect` | 环境检测报告（微信/渲染路径/CA 存在与信任分开报）+ 实时捕获状态 |
 | GET | `/api/captures` | 已捕获列表（`items` 与 `captures` 双写同值） |
 | GET | `/api/tasks` | 下载任务列表（`items` 与 `tasks` 双写同值） |
-| POST | `/api/download` | `{capture_id, mode, save_dir, quality}` 入队下载 |
+| POST | `/api/download` | `{capture_id, mode, video_dir, audio_dir, image_dir, save_dir?, quality}` 入队下载；三类路径各自独立，缺省回退 save_dir |
 | POST | `/api/proxy/start` | `{port?, install_trust?, set_system_proxy?}` 开始捕获（事务，见下） |
 | POST | `/api/proxy/stop` | 还原系统代理（验证后）再停代理 |
 | POST | `/api/diag` | 导出脱敏诊断报告，返回路径与报告本体 |

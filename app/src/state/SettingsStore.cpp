@@ -10,10 +10,20 @@ AppSettings SettingsStore::load()
 {
     QSettings settings;
     AppSettings out;
-    // 默认保存目录与核心一致：~/Videos/视频号。
-    out.saveDir = settings.value(QStringLiteral("saveDir"),
-                                 QDir::homePath() + QStringLiteral("/Videos/视频号"))
-                      .toString();
+    // 三类下载路径各自独立：视频/音频/图片。老版本只有 saveDir 时
+    // 三类先继承它（不搬动已有文件）；全新安装用系统媒体目录下的
+    // 「视频号」子文件夹。
+    const QString legacy = settings.value(QStringLiteral("saveDir")).toString().trimmed();
+    auto pick = [&](const char *key, const QString &fallback) {
+        const QString v = settings.value(QString::fromLatin1(key)).toString().trimmed();
+        if (!v.isEmpty())
+            return v;
+        return legacy.isEmpty() ? fallback : legacy;
+    };
+    out.videoDir = pick("videoDir", QDir::homePath() + QStringLiteral("/Videos/视频号"));
+    out.audioDir = pick("audioDir", QDir::homePath() + QStringLiteral("/Music/视频号"));
+    out.imageDir = pick("imageDir", QDir::homePath() + QStringLiteral("/Pictures/视频号"));
+    out.saveDir = out.videoDir;
     out.audioOnly = settings.value(QStringLiteral("audioOnly"), false).toBool();
     out.quality = settings.value(QStringLiteral("quality"), QStringLiteral("best")).toString();
     return out;
@@ -22,7 +32,10 @@ AppSettings SettingsStore::load()
 void SettingsStore::save(const AppSettings &settings)
 {
     QSettings store;
-    store.setValue(QStringLiteral("saveDir"), settings.saveDir.trimmed());
+    store.setValue(QStringLiteral("videoDir"), settings.videoDir.trimmed());
+    store.setValue(QStringLiteral("audioDir"), settings.audioDir.trimmed());
+    store.setValue(QStringLiteral("imageDir"), settings.imageDir.trimmed());
+    store.setValue(QStringLiteral("saveDir"), settings.videoDir.trimmed());
     store.setValue(QStringLiteral("audioOnly"), settings.audioOnly);
     store.setValue(QStringLiteral("quality"), settings.quality);
 }

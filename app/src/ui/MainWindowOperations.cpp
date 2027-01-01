@@ -387,10 +387,15 @@ void MainWindow::downloadSelected(bool audioOnly)
                            "列表为空时，先点「开始捕获」，再到微信里播放视频号视频。"));
         return;
     }
-    QString saveDirError;
-    if (!SettingsStore::validateSaveDir(m_saveDirEdit->text(), &saveDirError)) {
-        QMessageBox::warning(this, QStringLiteral("下载"), saveDirError);
-        return;
+    for (const auto &field : {qMakePair(QStringLiteral("视频下载路径"), m_videoDirEdit),
+                              qMakePair(QStringLiteral("音频下载路径"), m_audioDirEdit),
+                              qMakePair(QStringLiteral("图片下载路径"), m_imageDirEdit)}) {
+        QString dirError;
+        if (!SettingsStore::validateSaveDir(field.second->text(), &dirError)) {
+            QMessageBox::warning(this, QStringLiteral("下载"),
+                                 QStringLiteral("%1：%2").arg(field.first, dirError));
+            return;
+        }
     }
     saveSettings();
     // capture_id/mode/save_dir/quality 核心都会真正使用：quality 选清晰度
@@ -399,14 +404,18 @@ void MainWindow::downloadSelected(bool audioOnly)
     body.insert(QStringLiteral("capture_id"), captureId);
     body.insert(QStringLiteral("mode"),
                 audioOnly ? QStringLiteral("audio") : QStringLiteral("video"));
-    body.insert(QStringLiteral("save_dir"), m_saveDirEdit->text().trimmed());
+    body.insert(QStringLiteral("save_dir"), m_videoDirEdit->text().trimmed());
+    body.insert(QStringLiteral("video_dir"), m_videoDirEdit->text().trimmed());
+    body.insert(QStringLiteral("audio_dir"), m_audioDirEdit->text().trimmed());
+    body.insert(QStringLiteral("image_dir"), m_imageDirEdit->text().trimmed());
     body.insert(QStringLiteral("quality"), m_qualityCombo->currentData().toString());
 
     m_downloadButton->setEnabled(false);
     m_audioButton->setEnabled(false);
-    log(QStringLiteral("提交下载：capture_id=%1，模式=%2，清晰度=%3，保存目录=%4")
+    log(QStringLiteral("提交下载：capture_id=%1，模式=%2，清晰度=%3，视频路径=%4，音频路径=%5，图片路径=%6")
             .arg(captureId, audioOnly ? QStringLiteral("仅音频") : QStringLiteral("视频"),
-                 m_qualityCombo->currentText(), m_saveDirEdit->text().trimmed()));
+                 m_qualityCombo->currentText(), m_videoDirEdit->text().trimmed(),
+                 m_audioDirEdit->text().trimmed(), m_imageDirEdit->text().trimmed()));
     m_api->postJson(QStringLiteral("/api/download"), body,
              [this](bool ok, const QJsonDocument &doc, const QByteArray &,
                     const QString &error) {

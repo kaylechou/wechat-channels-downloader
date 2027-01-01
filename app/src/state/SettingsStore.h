@@ -6,7 +6,10 @@
 namespace wcd {
 
 struct AppSettings {
-    QString saveDir;
+    QString saveDir;   // legacy single dir (= videoDir, kept for compat)
+    QString videoDir;  // 视频下载路径
+    QString audioDir;  // 音频下载路径
+    QString imageDir;  // 图片（封面）下载路径
     bool audioOnly = false;
     QString quality = QStringLiteral("best");
 };

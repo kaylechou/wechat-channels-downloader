@@ -115,6 +115,7 @@ const (
 type taskMeta struct {
 	createdAt      time.Time
 	saveDir        string
+	dirs           download.Dirs
 	quality        string // requested
 	qualityApplied string
 	totalBytes     int64
@@ -971,6 +972,9 @@ type taskView struct {
 	OutFiles       []string  `json:"out_files,omitempty"`
 	OutputPath     string    `json:"output_path,omitempty"` // first artifact
 	SaveDir        string    `json:"save_dir,omitempty"`
+	VideoDir       string    `json:"video_dir,omitempty"`
+	AudioDir       string    `json:"audio_dir,omitempty"`
+	ImageDir       string    `json:"image_dir,omitempty"`
 	Quality        string    `json:"quality,omitempty"`
 	QualityApplied string    `json:"quality_applied,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -980,15 +984,24 @@ type taskView struct {
 // once. Downloads.Dir is never mutated, so concurrent requests with
 // different save dirs cannot cross directories.
 func (s *Server) managerFor(dir string) *download.Manager {
+	return s.managerForDirs(download.Dirs{Video: dir, Audio: dir, Image: dir})
+}
+
+// managerForDirs keys managers by the full video/audio/image dir triple,
+// so tasks with different per-kind paths never cross directories.
+func (s *Server) managerForDirs(dirs download.Dirs) *download.Manager {
+	dir := dirs.Video + "\x00" + dirs.Audio + "\x00" + dirs.Image
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.managers == nil {
 		s.managers = map[string]*download.Manager{}
 	}
 	if s.Downloads != nil {
-		if _, ok := s.managers[s.Downloads.Dir]; !ok {
-			s.managers[s.Downloads.Dir] = s.Downloads
-			s.managerOrder = append(s.managerOrder, s.Downloads.Dir)
+		dd := s.Downloads.ResolvedDirs()
+		defKey := dd.Video + "\x00" + dd.Audio + "\x00" + dd.Image
+		if _, ok := s.managers[defKey]; !ok {
+			s.managers[defKey] = s.Downloads
+			s.managerOrder = append(s.managerOrder, defKey)
 		}
 	}
 	if m, ok := s.managers[dir]; ok {
@@ -1000,7 +1013,7 @@ func (s *Server) managerFor(dir string) *download.Manager {
 	for len(s.managers) >= maxManagers {
 		evicted := false
 		for i, d := range s.managerOrder {
-			if s.Downloads != nil && d == s.Downloads.Dir {
+			if s.Downloads != nil && s.managers[d] == s.Downloads {
 				continue
 			}
 			idle := true
@@ -1021,7 +1034,7 @@ func (s *Server) managerFor(dir string) *download.Manager {
 			break
 		}
 	}
-	m := download.NewManager(dir, s.FFmpeg)
+	m := download.NewManagerDirs(dirs, s.FFmpeg)
 	s.managers[dir] = m
 	s.managerOrder = append(s.managerOrder, dir)
 	return m
@@ -1062,9 +1075,11 @@ func (s *Server) allManagers() []struct {
 		s.managers = map[string]*download.Manager{}
 	}
 	if s.Downloads != nil {
-		if _, ok := s.managers[s.Downloads.Dir]; !ok {
-			s.managers[s.Downloads.Dir] = s.Downloads
-			s.managerOrder = append([]string{s.Downloads.Dir}, s.managerOrder...)
+		dd := s.Downloads.ResolvedDirs()
+		defKey := dd.Video + "\x00" + dd.Audio + "\x00" + dd.Image
+		if _, ok := s.managers[defKey]; !ok {
+			s.managers[defKey] = s.Downloads
+			s.managerOrder = append([]string{defKey}, s.managerOrder...)
 		}
 	}
 	out := make([]struct {
@@ -1098,7 +1113,10 @@ func (s *Server) taskViews() []taskView {
 			v := taskView{
 				ID: id, Title: t.Title, Mode: string(t.Mode), Status: t.Status,
 				Progress: t.Progress, Error: t.Error, CreatedAt: t.CreatedAt,
-				SaveDir: entry.dir,
+				SaveDir: entry.mgr.ResolvedDirs().Video,
+				VideoDir: entry.mgr.ResolvedDirs().Video,
+				AudioDir: entry.mgr.ResolvedDirs().Audio,
+				ImageDir: entry.mgr.ResolvedDirs().Image,
 			}
 			if len(t.OutFiles) > 0 {
 				v.OutFiles = append([]string(nil), t.OutFiles...)
@@ -1111,6 +1129,7 @@ func (s *Server) taskViews() []taskView {
 			meta := s.taskMeta[id]
 			if meta != nil {
 				v.SaveDir = meta.saveDir
+				v.VideoDir, v.AudioDir, v.ImageDir = meta.dirs.Video, meta.dirs.Audio, meta.dirs.Image
 				v.Quality = meta.quality
 				v.QualityApplied = meta.qualityApplied
 				if t.Status == "downloading" {
@@ -1430,6 +1449,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		CaptureID string        `json:"capture_id"`
 		Mode      download.Mode `json:"mode"`
 		SaveDir   string        `json:"save_dir"`
+		VideoDir  string        `json:"video_dir"`
+		AudioDir  string        `json:"audio_dir"`
+		ImageDir  string        `json:"image_dir"`
 		Quality   string        `json:"quality"`
 	}
 	if !decodeBody(w, r, &body, false) {
@@ -1465,6 +1487,23 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Per-kind dirs: explicit video_dir/audio_dir/image_dir win, each
+	// falls back to save_dir (legacy single-dir clients keep working).
+	dirs := download.Dirs{Video: saveDir, Audio: saveDir, Image: saveDir}
+	for _, f := range []struct {
+		raw string
+		dst *string
+	}{{body.VideoDir, &dirs.Video}, {body.AudioDir, &dirs.Audio}, {body.ImageDir, &dirs.Image}} {
+		if strings.TrimSpace(f.raw) == "" {
+			continue
+		}
+		expanded, err := ExpandSaveDir(f.raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		*f.dst = expanded
+	}
 	spec, applied, specApplied, err := selectSpec(item, body.Quality)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1483,7 +1522,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	} else if applied == "" {
 		applied = "原始地址"
 	}
-	mgr := s.managerFor(saveDir)
+	mgr := s.managerForDirs(dirs)
 	// Manager index for the API task id must match taskViews ordering.
 	mgrIndex := 0
 	for i, e := range s.allManagers() {
@@ -1506,7 +1545,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.taskMeta[apiID] = &taskMeta{
 		createdAt: time.Now(),
-		saveDir:   saveDir, quality: body.Quality, qualityApplied: applied,
+		saveDir:   saveDir, dirs: dirs, quality: body.Quality, qualityApplied: applied,
 		totalBytes: totalBytes,
 	}
 	s.pruneTaskMetaLocked(nil)
@@ -1514,7 +1553,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "version": Version, "id": apiID, "task_id": apiID,
 		"title": t.Title, "mode": string(body.Mode), "status": "queued",
-		"save_dir": saveDir, "quality": body.Quality, "quality_applied": applied,
+		"save_dir": saveDir, "video_dir": dirs.Video, "audio_dir": dirs.Audio, "image_dir": dirs.Image,
+		"quality": body.Quality, "quality_applied": applied,
 	})
 }
 

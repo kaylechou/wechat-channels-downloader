@@ -109,7 +109,7 @@ jobs:
         with:
           draft: true
           tag_name: v${{ needs.windows.outputs.version }}
-          name: 微信视频号下载器 v${{ needs.windows.outputs.version }}
+          name: 微信视频号下载助手 v${{ needs.windows.outputs.version }}
           files: |
             dist/WCD-Setup-*.exe
             dist/WCD-portable-*.zip

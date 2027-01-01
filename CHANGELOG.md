@@ -1,6 +1,15 @@
 # Changelog
 
 ## 未发布
+- [packaging] 名字/图标/路径随包（2027-01-01，用户定名）：软件名
+  定为「微信视频号下载助手（WeChat Channels Downloader）」，图标
+  定版（微信绿双气泡+播放三角+金色下载徽章）入 app/assets，
+  进 Windows exe 资源、NSIS 安装/卸载程序与快捷方式、Mac .app
+  与界面窗口图标；NSIS 安装路径页明示默认 per-user 路径可浏览
+  更改、升级记住上次路径；下载路径拆三类独立设置（界面三行
+  视频/音频/图片路径各带浏览，核心 API video_dir/audio_dir/
+  image_dir，封面进图片路径、音频进音频路径，save_dir 兼容回退，
+  老设置自动继承）。打包走 CI windows-package/release 构建。
 - [ci] 推送后 CI Windows 剩余 2 失败修复（2027-01-01）：保存目录
   敏感判定补盘符根下 Unix 系统树（C:\etc 等，$HOME/../../etc
   不再放行）；资产名解析在所有 OS 拒绝以 / 开头的绝对路径

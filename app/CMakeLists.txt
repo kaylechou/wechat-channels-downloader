@@ -1,4 +1,4 @@
-# 微信视频号下载器 —— Qt6 Widgets 界面 + 随包 Go 核心 + FFmpeg
+# 微信视频号下载助手 —— Qt6 Widgets 界面 + 随包 Go 核心 + FFmpeg
 # 构建（装有 Qt6 的机器）：
 #   cmake -S . -B build -DCMAKE_PREFIX_PATH=<Qt6 安装路径> \
 #         -DWCD_CORE_EXE=<wcd[.exe] 路径> -DWCD_FFMPEG_EXE=<ffmpeg[.exe] 路径>
@@ -13,7 +13,7 @@ cmake_minimum_required(VERSION 3.21)
 # 版本号与核心 api.Version、main.cpp 的 setApplicationVersion 三处一致。
 project(WeChatChannelsDownloader
     VERSION 0.1.0
-    DESCRIPTION "微信视频号下载器（Qt6 Widgets 界面 + 本地 Go 核心）"
+    DESCRIPTION "微信视频号下载助手（Qt6 Widgets 界面 + 本地 Go 核心）"
     LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -51,7 +51,16 @@ add_executable(WeChatChannelsDownloader WIN32 MACOSX_BUNDLE
     src/ui/StatusLight.cpp
     src/ui/Format.h
     src/ui/Format.cpp
+    resources.qrc
 )
+if(WIN32)
+    target_sources(WeChatChannelsDownloader PRIVATE app.rc)
+endif()
+if(APPLE)
+    target_sources(WeChatChannelsDownloader PRIVATE assets/icon.icns)
+    set_source_files_properties(assets/icon.icns PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources")
+endif()
 
 target_include_directories(WeChatChannelsDownloader PRIVATE src)
 
@@ -62,7 +71,8 @@ target_link_libraries(WeChatChannelsDownloader PRIVATE
 
 set_target_properties(WeChatChannelsDownloader PROPERTIES
     OUTPUT_NAME "WeChatChannelsDownloader"
-    MACOSX_BUNDLE_BUNDLE_NAME "微信视频号下载器"
+    MACOSX_BUNDLE_BUNDLE_NAME "微信视频号下载助手"
+    MACOSX_BUNDLE_ICON_FILE "icon.icns"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.jkspace.wechat-channels-downloader"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"

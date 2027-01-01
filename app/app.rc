@@ -1,0 +1,4 @@
+// Windows resource: application icon (微信视频号下载助手, green chat
+// bubbles + play triangle + gold download badge; see assets/).
+#include <windows.h>
+IDI_ICON1 ICON "assets/icon.ico"

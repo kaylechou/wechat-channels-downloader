@@ -87,7 +87,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `wcd — 微信视频号下载器核心（个人备份）
+	fmt.Fprintln(os.Stderr, `wcd — 微信视频号下载助手核心（个人备份）
 用法:
   wcd serve [-port 0] [-proxy-port 0] [-out DIR] [-token-stdin]  启动核心 API（捕获经 API 开始）
   wcd detect                                                     环境检测（JSON）

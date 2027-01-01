@@ -2,7 +2,7 @@
 # Build WCD for macOS: Go core + Qt .app + macdeployqt + pinned FFmpeg.
 # Unsigned / not notarized (same policy as the Pro tool): first launch
 # needs right-click -> Open; quarantine can be cleared with
-#   xattr -cr /Applications/微信视频号下载器.app
+#   xattr -cr /Applications/微信视频号下载助手.app
 #
 # Prerequisites: Go 1.23+, Qt 6 with macdeployqt, CMake, Python 3.
 # Usage: ./build-macos.sh <version> [arm64|amd64] [--skip-qt]
@@ -30,7 +30,7 @@ SKIP_FFMPEG_DEV=0
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST="$ROOT/dist"
-APP="$DIST/微信视频号下载器.app"
+APP="$DIST/微信视频号下载助手.app"
 MACOS_DIR="$APP/Contents/MacOS"
 mkdir -p "$DIST" "$MACOS_DIR"
 

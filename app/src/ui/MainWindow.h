@@ -9,7 +9,7 @@
 //                             proxy_running/proxy_addr/system_proxy_set、
 //                             ca_exists/cert_trusted（存在≠已信任）
 //   GET  /api/captures        duration_sec/quality_label/size_bytes
-//   POST /api/download        {capture_id, mode, save_dir, quality}
+//   POST /api/download        {capture_id, mode, video_dir, audio_dir, image_dir, quality}
 //   GET  /api/tasks           error/out_files/output_path/speed_bps
 //   POST /api/proxy/start     装证书信任+设系统代理+起代理，返回 proxy_addr
 //   POST /api/proxy/stop      还原系统代理后停代理，失败如实报错
@@ -92,7 +92,9 @@ private:
     QTableWidget *m_capturesTable = nullptr;
     QTableWidget *m_tasksTable = nullptr;
 
-    QLineEdit *m_saveDirEdit = nullptr;
+    QLineEdit *m_videoDirEdit = nullptr;
+    QLineEdit *m_audioDirEdit = nullptr;
+    QLineEdit *m_imageDirEdit = nullptr;
     QCheckBox *m_audioOnlyCheck = nullptr;
     QComboBox *m_qualityCombo = nullptr;
 

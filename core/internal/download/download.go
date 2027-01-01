@@ -66,8 +66,18 @@ type Task struct {
 // DefaultAllowedHosts are the CDN roots media/cover URLs may live under.
 var DefaultAllowedHosts = []string{"video.qq.com", "weixin.qq.com", "qpic.cn", "qlogo.cn"}
 
+// Dirs are the per-kind output directories: video files (and the
+// resumable .part), extracted audio, and cover images each land in
+// their own folder. Empty fields fall back to Manager.Dir.
+type Dirs struct {
+	Video string `json:"video_dir"`
+	Audio string `json:"audio_dir"`
+	Image string `json:"image_dir"`
+}
+
 type Manager struct {
 	Dir    string
+	Dirs   Dirs // per-kind dirs; empty field = Dir
 	FFmpeg *ffmpeg.Tool
 	Client *http.Client
 	// AllowedHosts overrides DefaultAllowedHosts when non-empty.
@@ -107,6 +117,28 @@ type keyLockEntry struct {
 func NewManager(dir string, ff *ffmpeg.Tool) *Manager {
 	return &Manager{Dir: dir, FFmpeg: ff, Client: safeClient(),
 		claimed: map[string]bool{}, keyLock: map[string]*keyLockEntry{}}
+}
+
+// NewManagerDirs builds a manager with separate video/audio/image dirs.
+func NewManagerDirs(dirs Dirs, ff *ffmpeg.Tool) *Manager {
+	m := NewManager(dirs.Video, ff)
+	m.Dirs = dirs
+	return m
+}
+
+// ResolvedDirs returns the effective per-kind dirs (fallback to Dir).
+func (m *Manager) ResolvedDirs() Dirs {
+	d := m.Dirs
+	if d.Video == "" {
+		d.Video = m.Dir
+	}
+	if d.Audio == "" {
+		d.Audio = m.Dir
+	}
+	if d.Image == "" {
+		d.Image = m.Dir
+	}
+	return d
 }
 
 // safeClient is the media-download shape of the shared safehttp
@@ -316,9 +348,12 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 		m.set(t, "failed", -1, err)
 		return
 	}
-	if err := os.MkdirAll(m.Dir, 0o755); err != nil {
-		m.set(t, "failed", -1, err)
-		return
+	dirs := m.ResolvedDirs()
+	for _, d := range []string{dirs.Video, dirs.Audio, dirs.Image} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			m.set(t, "failed", -1, err)
+			return
+		}
 	}
 	base := SafeName(item.Title)
 	if item.Author != "" {
@@ -329,11 +364,11 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 	unlock := m.lockKey(base + "|" + item.MediaURL)
 	defer unlock()
 
-	videoPath, releaseVideo := m.claimPath(filepath.Join(m.Dir, base+".mp4"))
+	videoPath, releaseVideo := m.claimPath(filepath.Join(dirs.Video, base+".mp4"))
 	defer releaseVideo()
 	// .part name is bound to the URL hash, not just title+date.
 	sum := sha256.Sum256([]byte(item.MediaURL))
-	partPath := filepath.Join(m.Dir, truncateFilename(base+"-"+hex.EncodeToString(sum[:6])+".part"))
+	partPath := filepath.Join(dirs.Video, truncateFilename(base+"-"+hex.EncodeToString(sum[:6])+".part"))
 
 	m.set(t, "downloading", 0, nil)
 	if err := m.fetch(ctx, item.MediaURL, partPath, expectedSize(item), func(done, total int64) {
@@ -382,7 +417,7 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 			m.set(t, "failed", -1, fmt.Errorf("FFmpeg 不可用，无法提取音频（视频已保存）"))
 			return
 		}
-		audioPath, releaseAudio := m.claimPath(filepath.Join(m.Dir, base+".m4a"))
+		audioPath, releaseAudio := m.claimPath(filepath.Join(dirs.Audio, base+".m4a"))
 		err := m.FFmpeg.ExtractAudio(ctx, videoPath, audioPath)
 		releaseAudio()
 		if err != nil {
@@ -400,7 +435,7 @@ func (m *Manager) run(ctx context.Context, t *Task, item capture.Item) {
 		}
 	}
 	if item.CoverURL != "" && m.ValidateURL(item.CoverURL) == nil {
-		coverPath, releaseCover := m.claimPath(filepath.Join(m.Dir, base+".jpg"))
+		coverPath, releaseCover := m.claimPath(filepath.Join(dirs.Image, base+".jpg"))
 		coverPart := coverPath + ".part"
 		if err := m.fetch(ctx, item.CoverURL, coverPart, 0, nil); err == nil {
 			if err := linkOrRename(coverPart, coverPath); err == nil {
