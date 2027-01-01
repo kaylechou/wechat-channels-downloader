@@ -63,7 +63,7 @@ jobs:
           GOOS=darwin GOARCH=amd64 go build -o ../dist/wcd-darwin-amd64 ./cmd/wcd
           GOOS=linux GOARCH=amd64 go build -o ../dist/wcd-linux-amd64 ./cmd/wcd
           cd ../dist && sha256sum wcd-* > SHA256SUMS-core.txt && cat SHA256SUMS-core.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wcd-core-${{ matrix.os }}
           path: dist/
@@ -177,7 +177,7 @@ jobs:
             throw "invalid version: $version"
           }
           .\packaging\windows\build-windows.ps1 -Version $version -QtDir $env:QT_ROOT_DIR -WithAria2
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wcd-windows-package
           path: |
@@ -229,7 +229,7 @@ jobs:
           fi
           export QTDIR="$QT_ROOT_DIR"
           ./packaging/macos/build-macos.sh "$version" "$ARCH"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wcd-macos-package-${{ matrix.arch }}
           path: |
