@@ -136,7 +136,8 @@ codesign --force --deep --sign - "$APP" || \
 # 7) Zip with ditto (preserves bundle structure/symlinks).
 OUT="$DIST/WCD-$VERSION-macos-$ARCH.zip"
 rm -f "$OUT"
-ditto -c -k --keepParent "$APP" "$OUT"
+# --norsrc: no AppleDouble ._* sidecars in the shipped zip.
+ditto -c -k --keepParent --norsrc "$APP" "$OUT"
 echo "Done: $OUT"
 echo "Uninstall: run the in-app cleanup first (restore proxy/trust), then"
 echo "drag the .app to Trash and optionally delete ~/.wcd."

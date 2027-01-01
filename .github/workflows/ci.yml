@@ -300,8 +300,8 @@ jobs:
           $pem = Get-Content $caCrt -Raw
           $b64 = ($pem -replace '-----BEGIN CERTIFICATE-----','' `
             -replace '-----END CERTIFICATE-----','' -replace '\s','')
-          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
-            [Convert]::FromBase64String($b64))
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            [byte[]][Convert]::FromBase64String($b64))
           "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
           certutil -user -addstore Root $caCrt | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'certutil addstore failed' }
