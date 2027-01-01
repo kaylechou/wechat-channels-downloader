@@ -303,12 +303,29 @@ jobs:
           $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
             [byte[]][Convert]::FromBase64String($b64))
           "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-          # certutil -addstore Root hangs on the security-warning
-          # dialog in a headless runner (even with -f; runs
-          # 53169464479/53171444290). Import-Certificate into the
-          # CurrentUser Root store does not prompt.
-          Import-Certificate -FilePath $caCrt `
-            -CertStoreLocation Cert:\CurrentUser\Root | Out-Host
+          # Planting trust via certutil -addstore / Import-Certificate
+          # hangs on the Root-store security-warning dialog in a
+          # headless runner (runs 53169464479/53171444290/53173861040).
+          # Write the serialized cert blob directly to the CurrentUser
+          # Root registry store instead (MS-GPEF property records:
+          # SHA1_HASH=3, cert DER=32; reserved=1). The product's
+          # certutil -delstore on uninstall must still clear it by
+          # fingerprint -- that removal is what this smoke verifies.
+          # Real-machine trust install (interactive dialog) is
+          # user-verified: 0.1.x showed cert trusted on the real PC.
+          $der = [Convert]::FromBase64String($b64)
+          $sha1 = [System.Security.Cryptography.SHA1]::Create().ComputeHash($der)
+          $ms = [System.IO.MemoryStream]::new()
+          foreach ($rec in @(@(3, $sha1), @(32, $der))) {
+            $ms.Write([BitConverter]::GetBytes([int]$rec[0]), 0, 4)
+            $ms.Write([BitConverter]::GetBytes([int]1), 0, 4)
+            $ms.Write([BitConverter]::GetBytes([int]$rec[1].Length), 0, 4)
+            $ms.Write($rec[1], 0, $rec[1].Length)
+          }
+          $regPath = "HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\$($cert.Thumbprint)"
+          New-Item -Path $regPath -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name Blob -Value $ms.ToArray() `
+            -PropertyType Binary -Force | Out-Null
           $inStore = Get-ChildItem Cert:\CurrentUser\Root |
             Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
           if (-not $inStore) { throw 'CA not in user Root store after addstore' }
