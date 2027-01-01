@@ -326,10 +326,15 @@ jobs:
           }
           Write-Record 3 $sha1
           Write-Record 32 $der
-          $regPath = "HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\$($cert.Thumbprint)"
-          New-Item -Path $regPath -Force | Out-Null
-          New-ItemProperty -Path $regPath -Name Blob -Value $ms.ToArray() `
-            -PropertyType Binary -Force | Out-Null
+          $blob = $ms.ToArray()
+          $regSub = "Software\Microsoft\SystemCertificates\Root\Certificates\$($cert.Thumbprint)"
+          $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regSub)
+          $regKey.SetValue('Blob', $blob, [Microsoft.Win32.RegistryValueKind]::Binary)
+          $regKey.Close()
+          $readBack = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regSub).GetValue('Blob')
+          Write-Host "planted blob bytes=$($blob.Length) readback=$($readBack.Length) thumb=$($cert.Thumbprint)"
+          certutil -user -store Root $cert.Thumbprint | Out-Host
+          Write-Host "certutil store exit=$LASTEXITCODE"
           $inStore = Get-ChildItem Cert:\CurrentUser\Root |
             Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
           if (-not $inStore) { throw 'CA not in user Root store after addstore' }
