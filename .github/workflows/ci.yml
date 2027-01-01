@@ -316,12 +316,16 @@ jobs:
           $der = [Convert]::FromBase64String($b64)
           $sha1 = [System.Security.Cryptography.SHA1]::Create().ComputeHash($der)
           $ms = [System.IO.MemoryStream]::new()
-          foreach ($rec in @(@(3, $sha1), @(32, $der))) {
-            $ms.Write([BitConverter]::GetBytes([int]$rec[0]), 0, 4)
+          # Typed params: nested @(@(id, bytes)) arrays flatten byte[]
+          # in PowerShell and corrupt the blob (run 53175843519).
+          function Write-Record([int]$id, [byte[]]$data) {
+            $ms.Write([BitConverter]::GetBytes($id), 0, 4)
             $ms.Write([BitConverter]::GetBytes([int]1), 0, 4)
-            $ms.Write([BitConverter]::GetBytes([int]$rec[1].Length), 0, 4)
-            $ms.Write($rec[1], 0, $rec[1].Length)
+            $ms.Write([BitConverter]::GetBytes([int]$data.Length), 0, 4)
+            $ms.Write($data, 0, $data.Length)
           }
+          Write-Record 3 $sha1
+          Write-Record 32 $der
           $regPath = "HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\$($cert.Thumbprint)"
           New-Item -Path $regPath -Force | Out-Null
           New-ItemProperty -Path $regPath -Name Blob -Value $ms.ToArray() `
