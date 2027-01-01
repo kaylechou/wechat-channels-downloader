@@ -376,9 +376,10 @@ jobs:
               throw "proxy not restored: $n was '$($snap.$n)', now '$now'"
             }
           }
-          $left = Get-ChildItem Cert:\CurrentUser\Root |
-            Where-Object { $_.Thumbprint -eq $env:CA_THUMBPRINT }
-          if ($left) { throw "CA fingerprint $env:CA_THUMBPRINT still in user Root after uninstall" }
+          # Cert:\CurrentUser\Root is a merged view including machine
+          # roots, so check the user registry store directly.
+          $userReg = "HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\$env:CA_THUMBPRINT"
+          if (Test-Path $userReg) { throw "CA fingerprint $env:CA_THUMBPRINT still in user Root after uninstall" }
           # Remove the machine-store plant (see plant step comment:
           # headless CI cannot plant user Root trust).
           certutil -delstore Root $env:CA_THUMBPRINT | Out-Host
