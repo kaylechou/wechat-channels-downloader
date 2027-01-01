@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0（2027-01-01 发布）
+- Windows 安装版 + 便携版正式发布（GitHub Release v0.1.0，用户决定
+  先发、自行真机验证）；下载说明 txt 发 TG（只 push 一份）。
+  真机微信双路径捕获、安装/卸载还原仍待用户实测；Mac 版未出。
+
 ## 未发布
 - [packaging] 名字/图标/路径随包（2027-01-01，用户定名）：软件名
   定为「微信视频号下载助手（WeChat Channels Downloader）」，图标
