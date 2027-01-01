@@ -91,8 +91,19 @@ if ($LASTEXITCODE -ne 0) { throw "portable packaging failed" }
 #    installer without the UI must never ship.
 if (-not $SkipQt -and -not $PortableOnly) {
     $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-    if (-not $makensis) { throw "makensis not found (install NSIS 3)" }
-    & $makensis.Source "/DSTAGE=$Stage" "/DVERSION=$Version" `
+    $makensisExe = if ($makensis) { $makensis.Source } else { $null }
+    if (-not $makensisExe) {
+        # choco install nsis does not refresh PATH in the same session;
+        # fall back to the standard NSIS install locations.
+        foreach ($cand in @("$env:ProgramFiles\NSIS\makensis.exe",
+                            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+                            "C:\Program Files\NSIS\makensis.exe",
+                            "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            if ($cand -and (Test-Path $cand)) { $makensisExe = $cand; break }
+        }
+    }
+    if (-not $makensisExe) { throw "makensis not found (install NSIS 3)" }
+    & $makensisExe "/DSTAGE=$Stage" "/DVERSION=$Version" `
         "/DOUTFILE=$Dist\WCD-Setup-$Version.exe" "$PSScriptRoot\wcd.nsi"
     if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
 }
