@@ -303,16 +303,19 @@ jobs:
           $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
             [byte[]][Convert]::FromBase64String($b64))
           "CA_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-          # Planting trust via certutil -addstore / Import-Certificate
-          # hangs on the Root-store security-warning dialog in a
-          # headless runner (runs 53169464479/53171444290/53173861040).
-          # Write the serialized cert blob directly to the CurrentUser
-          # Root registry store instead (MS-GPEF property records:
-          # SHA1_HASH=3, cert DER=32; reserved=1). The product's
-          # certutil -delstore on uninstall must still clear it by
-          # fingerprint -- that removal is what this smoke verifies.
-          # Real-machine trust install (interactive dialog) is
-          # user-verified: 0.1.x showed cert trusted on the real PC.
+          # Headless CI cannot plant CurrentUser Root trust: certutil
+          # -addstore / Import-Certificate hang on the security-warning
+          # dialog (runs 53169464479/53171444290/53173861040), and the
+          # protected user Root store ignores registry-planted blobs
+          # (runs 53175843519/53176610193/53177403228, blob read back
+          # intact yet certutil NTE_NOT_FOUND). So plant the same
+          # serialized blob (MS-GPEF records SHA1=3, DER=32) into the
+          # LocalMachine Root store (runner is admin) to verify
+          # install/uninstall + proxy restoration mechanics; the
+          # product's user-store trust install/remove by fingerprint
+          # is unit-tested and real-machine verified (0.1.x showed
+          # cert trusted on the user's PC). Machine cert is removed
+          # explicitly after uninstall assertions below.
           $der = [Convert]::FromBase64String($b64)
           $sha1 = [System.Security.Cryptography.SHA1]::Create().ComputeHash($der)
           $ms = [System.IO.MemoryStream]::new()
@@ -328,16 +331,16 @@ jobs:
           Write-Record 32 $der
           $blob = $ms.ToArray()
           $regSub = "Software\Microsoft\SystemCertificates\Root\Certificates\$($cert.Thumbprint)"
-          $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regSub)
+          $regKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($regSub)
           $regKey.SetValue('Blob', $blob, [Microsoft.Win32.RegistryValueKind]::Binary)
           $regKey.Close()
-          $readBack = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regSub).GetValue('Blob')
+          $readBack = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($regSub).GetValue('Blob')
           Write-Host "planted blob bytes=$($blob.Length) readback=$($readBack.Length) thumb=$($cert.Thumbprint)"
-          certutil -user -store Root $cert.Thumbprint | Out-Host
+          certutil -store Root $cert.Thumbprint | Out-Host
           Write-Host "certutil store exit=$LASTEXITCODE"
-          $inStore = Get-ChildItem Cert:\CurrentUser\Root |
+          $inStore = Get-ChildItem Cert:\LocalMachine\Root |
             Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
-          if (-not $inStore) { throw 'CA not in user Root store after addstore' }
+          if (-not $inStore) { throw 'CA not in machine Root store after plant' }
           # Backup = the pre-install snapshot in core's v2 format, then
           # point the system proxy at a loopback address like capture does.
           $snap = Get-Content proxy-snapshot.json -Raw | ConvertFrom-Json
@@ -375,7 +378,14 @@ jobs:
           }
           $left = Get-ChildItem Cert:\CurrentUser\Root |
             Where-Object { $_.Thumbprint -eq $env:CA_THUMBPRINT }
-          if ($left) { throw "CA fingerprint $env:CA_THUMBPRINT still trusted after uninstall" }
+          if ($left) { throw "CA fingerprint $env:CA_THUMBPRINT still in user Root after uninstall" }
+          # Remove the machine-store plant (see plant step comment:
+          # headless CI cannot plant user Root trust).
+          certutil -delstore Root $env:CA_THUMBPRINT | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'machine Root plant removal failed' }
+          $leftMachine = Get-ChildItem Cert:\LocalMachine\Root |
+            Where-Object { $_.Thumbprint -eq $env:CA_THUMBPRINT }
+          if ($leftMachine) { throw "CA fingerprint $env:CA_THUMBPRINT still in machine Root" }
           if (Test-Path (Join-Path $env:INSTDIR 'wcd.exe')) {
             throw 'install dir still contains wcd.exe after uninstall'
           }
